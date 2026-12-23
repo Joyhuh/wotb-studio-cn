@@ -2,6 +2,8 @@ mod commands;
 
 use resourcefs::DiskVfs;
 use std::{path::PathBuf, sync::Mutex};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use tauri::Manager;
 
 /// Shared application state - held across all Tauri commands.
@@ -10,6 +12,8 @@ pub struct AppState {
     pub vfs: Mutex<Option<DiskVfs>>,
     pub game_root: Mutex<Option<PathBuf>>,
     pub runtime_root: Mutex<Option<PathBuf>>,
+    /// Cooperative cancellation flag for the currently running DVPL unpack job.
+    pub unpack_cancel: Arc<AtomicBool>,
     pub presence: commands::presence::PresenceService,
 }
 
@@ -22,6 +26,7 @@ pub fn run() {
             vfs: Mutex::new(None),
             game_root: Mutex::new(None),
             runtime_root: Mutex::new(None),
+            unpack_cancel: Arc::new(AtomicBool::new(false)),
             presence: commands::presence::PresenceService::new(),
         })
         .on_window_event(|window, event| {
@@ -91,6 +96,7 @@ pub fn run() {
             commands::voice::voice_import,
             commands::voice::voice_backups, commands::voice::voice_backups_prune,
             commands::voice::voice_restore,
+            commands::voice::voice_restore_backup,
             // crew voice pack crafting
             commands::voice_craft::voice_craft_slots,
             commands::voice_craft::voice_craft_build,
@@ -99,6 +105,7 @@ pub fn run() {
             // one-way dvpl unpacking
             commands::unpack::dvpl_scan,
             commands::unpack::dvpl_unpack_files,
+            commands::unpack::dvpl_unpack_cancel,
             // external TTS bridge + wav processing
             commands::tts::tts_generate,
             commands::tts::wav_info,

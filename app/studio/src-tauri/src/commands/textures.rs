@@ -54,6 +54,34 @@ pub const SLOT_PBR_MISC: &str = "pbr_misc";
 pub const SLOT_CAMO: &str = "camo";
 
 const PREVIEW_MAX: u32 = 256;
+/// Generated textures and decoded source images stay within these limits to
+/// avoid integer overflow and multi-hundred-megabyte allocations on corrupt or
+/// hostile inputs.
+const MAX_TEXTURE_SIDE: u32 = 4096;
+const MAX_TEXTURE_PIXELS: u64 = 4096 * 4096;
+const MAX_SOURCE_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn validate_dimensions(width: u32, height: u32) -> Result<()> {
+    if width == 0 || height == 0 {
+        bail!("图片尺寸为空");
+    }
+    if width > MAX_TEXTURE_SIDE || height > MAX_TEXTURE_SIDE {
+        bail!("图片尺寸 {width}×{height} 超过上限 {MAX_TEXTURE_SIDE}×{MAX_TEXTURE_SIDE}");
+    }
+    if (width as u64) * (height as u64) > MAX_TEXTURE_PIXELS {
+        bail!("图片像素数超过上限");
+    }
+    Ok(())
+}
+
+fn validate_output_size(size: Option<u32>) -> Result<()> {
+    if let Some(value) = size {
+        if !(4..=MAX_TEXTURE_SIDE).contains(&value) || !value.is_power_of_two() {
+            bail!("输出尺寸必须是 4 到 {MAX_TEXTURE_SIDE} 之间的 2 的幂");
+        }
+    }
+    Ok(())
+}
 
 #[derive(Serialize, Clone)]
 pub struct TankDto {
@@ -83,6 +111,7 @@ pub struct BackupDto {
     pub backup_rel: String,
     pub size: u64,
     pub stamp: u64,
+    pub seq: u32,
 }
 
 #[derive(Serialize, Clone)]
@@ -152,6 +181,7 @@ impl DdsFormat {
     }
 }
 
+#[derive(Debug)]
 struct DdsInfo {
     width: u32,
     height: u32,
@@ -229,6 +259,9 @@ fn parse_dds(data: &[u8]) -> Result<DdsInfo> {
         b"DXT3" => (DdsFormat::Bc2, 128),
         b"DXT5" => (DdsFormat::Bc3, 128),
         b"DX10" => {
+            if data.len() < 148 {
+                bail!("DX10 DDS 头不完整");
+            }
             let dxgi = u32::from_le_bytes(data[128..132].try_into().unwrap());
             match dxgi {
                 DXGI_BC1_UNORM => (DdsFormat::Bc1, 148),
@@ -240,6 +273,7 @@ fn parse_dds(data: &[u8]) -> Result<DdsInfo> {
         }
         other => bail!("不支持的 DDS 压缩格式 {}", String::from_utf8_lossy(other)),
     };
+    validate_dimensions(width, height)?;
     Ok(DdsInfo { width, height, mips, format, header_len })
 }
 
@@ -247,25 +281,27 @@ fn parse_pvr(data: &[u8]) -> Result<PvrInfo> {
     if data.len() < 52 || &data[0..4] != PVR_MAGIC {
         bail!("不是 PVR3 文件");
     }
+    let height = u32::from_le_bytes(data[24..28].try_into().unwrap());
+    let width = u32::from_le_bytes(data[28..32].try_into().unwrap());
+    validate_dimensions(width, height)?;
     let fmt_lo = u32::from_le_bytes(data[8..12].try_into().unwrap());
     if fmt_lo != PVR3_FORMAT_UNCOMPRESSED {
         bail!("不支持的 PVR 像素格式 {fmt_lo}（目前只支持 8bpp 未压缩迷彩遮罩）");
     }
-    let height = u32::from_le_bytes(data[24..28].try_into().unwrap());
-    let width = u32::from_le_bytes(data[28..32].try_into().unwrap());
     let mips = u32::from_le_bytes(data[44..48].try_into().unwrap()).max(1);
     let meta_len = u32::from_le_bytes(data[48..52].try_into().unwrap()) as usize;
     let meta_end = 52usize
         .checked_add(meta_len)
         .context("PVR 元数据长度溢出")?;
-    if data.len() < meta_end || width == 0 || height == 0 {
+    if data.len() < meta_end {
         bail!("PVR 头不完整");
     }
     let pixels = data[meta_end..].to_vec();
     let mut expected: u64 = 0;
     let (mut w, mut h) = (width, height);
     loop {
-        expected += (w as u64) * (h as u64);
+        let layer = (w as u64).checked_mul(h as u64).context("PVR mip 尺寸溢出")?;
+        expected = expected.checked_add(layer).context("PVR 像素总量溢出")?;
         if w <= 1 && h <= 1 {
             break;
         }
@@ -311,9 +347,7 @@ fn encode_level(format: DdsFormat, rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
 
 fn build_dds(img: &RgbaImage, format: DdsFormat) -> Result<Vec<u8>> {
     let (width, height) = (img.width(), img.height());
-    if width == 0 || height == 0 {
-        bail!("图片尺寸为空");
-    }
+    validate_dimensions(width, height)?;
     let mips = mip_count(width, height);
 
     let mut payload: Vec<u8> = Vec::new();
@@ -369,16 +403,14 @@ fn build_dds(img: &RgbaImage, format: DdsFormat) -> Result<Vec<u8>> {
 fn decode_dds(data: &[u8]) -> Result<RgbaImage> {
     let info = parse_dds(data)?;
     let (w, h) = (info.width as usize, info.height as usize);
-    if w == 0 || h == 0 {
-        bail!("DDS 尺寸为空");
-    }
     let tx = info.format.tx();
     let need = tx.compressed_size(w, h);
     let bytes = data.get(info.header_len..).context("DDS 数据缺失")?;
     if bytes.len() < need {
         bail!("DDS 数据不完整: 需要 {need} 字节，实际 {}", bytes.len());
     }
-    let mut rgba = vec![0u8; w * h * 4];
+    let rgba_len = w.checked_mul(h).and_then(|n| n.checked_mul(4)).context("DDS 解码大小溢出")?;
+    let mut rgba = vec![0u8; rgba_len];
     tx.decompress(&bytes[..need], w, h, &mut rgba);
     RgbaImage::from_raw(info.width, info.height, rgba).context("无法构造预览图")
 }
@@ -410,9 +442,7 @@ fn to_gray(img: &RgbaImage, w: u32, h: u32) -> Vec<u8> {
 
 fn build_pvr(info: &PvrInfo, img: &RgbaImage) -> Result<Vec<u8>> {
     let (w, h) = (img.width(), img.height());
-    if w == 0 || h == 0 {
-        bail!("图片尺寸为空");
-    }
+    validate_dimensions(w, h)?;
     let gray = to_gray(img, w, h);
     let mips = mip_count(w, h);
 
@@ -469,10 +499,6 @@ fn thumbnail(img: &RgbaImage, max: u32) -> RgbaImage {
     image::imageops::resize(img, nw, nh, FilterType::Triangle)
 }
 
-fn resize_square(img: &RgbaImage, size: u32) -> RgbaImage {
-    image::imageops::resize(img, size, size, FilterType::Lanczos3)
-}
-
 fn collect_backups(dir: &Path, base: &Path, out: &mut Vec<BackupDto>) {
     let Ok(reader) = fs::read_dir(dir) else { return };
     for entry in reader.flatten() {
@@ -486,7 +512,9 @@ fn collect_backups(dir: &Path, base: &Path, out: &mut Vec<BackupDto>) {
         if !original.ends_with(".dvpl") {
             continue;
         }
-        let Some(stamp) = rest.split('_').next().and_then(|s| s.parse::<u64>().ok()) else { continue };
+        let mut parts = rest.split('_');
+        let Some(stamp) = parts.next().and_then(|s| s.parse::<u64>().ok()) else { continue };
+        let seq = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
         let dir_rel = path.parent().and_then(|p| p.strip_prefix(base).ok()).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
         let original_rel = if dir_rel.is_empty() { original.to_string() } else { format!("{dir_rel}/{original}") };
         let backup_rel = path.strip_prefix(base).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
@@ -495,6 +523,7 @@ fn collect_backups(dir: &Path, base: &Path, out: &mut Vec<BackupDto>) {
             backup_rel,
             size: entry.metadata().map(|m| m.len()).unwrap_or(0),
             stamp,
+            seq,
         });
     }
 }
@@ -514,7 +543,7 @@ fn probe_texture(full: &Path, kind: &str) -> Result<(u32, u32, u32, String)> {
 // 智能合成：把导入的图片「融合」进坦克贴图，而不是直接覆盖
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum ComposeEffect {
     /// 色彩主题化：把图片色调迁移到贴图上，保留原图明暗结构。
     Color,
@@ -567,11 +596,28 @@ fn cached_load_art(path: &str) -> Result<std::sync::Arc<RgbaImage>> {
 }
 
 fn load_art(path: &str) -> Result<RgbaImage> {
-    Ok(image::ImageReader::open(path)
+    let meta = fs::metadata(path).map_err(|e| anyhow!("无法打开图片 {path}：{e}"))?;
+    if meta.len() > MAX_SOURCE_IMAGE_BYTES {
+        bail!("图片文件过大（上限 {} MiB）", MAX_SOURCE_IMAGE_BYTES / 1024 / 1024);
+    }
+    // Read the dimensions from the header first so a decompression bomb is
+    // rejected before the decoder allocates the full RGBA buffer.
+    let (width, height) = image::ImageReader::open(path)
         .map_err(|e| anyhow!("无法打开图片 {path}：{e}"))?
+        .with_guessed_format()
+        .map_err(|e| anyhow!("无法识别图片格式 {path}：{e}"))?
+        .into_dimensions()
+        .map_err(|e| anyhow!("无法读取图片尺寸 {path}：{e}"))?;
+    validate_dimensions(width, height)?;
+    let img = image::ImageReader::open(path)
+        .map_err(|e| anyhow!("无法打开图片 {path}：{e}"))?
+        .with_guessed_format()
+        .map_err(|e| anyhow!("无法识别图片格式 {path}：{e}"))?
         .decode()
         .map_err(|e| anyhow!("无法解码图片 {path}：{e}"))?
-        .to_rgba8())
+        .to_rgba8();
+    validate_dimensions(img.width(), img.height())?;
+    Ok(img)
 }
 
 /// 色彩主题化（Reinhard 色彩迁移）：`out = (base - base_mean) / base_std * art_std + art_mean`。
@@ -588,25 +634,32 @@ fn resize_art(art: &RgbaImage, w: u32, h: u32) -> RgbaImage {
 fn compose_color(base: &RgbaImage, art: &RgbaImage, strength: f32) -> RgbaImage {
     let (w, h) = base.dimensions();
     let art = resize_art(art, w, h);
-    let n = (w as f64) * (h as f64);
     let mut bsum = [0f64; 3];
     let mut bsq = [0f64; 3];
     let mut asum = [0f64; 3];
     let mut asq = [0f64; 3];
+    let mut weight_sum = 0f64;
     for (bp, ap) in base.pixels().zip(art.pixels()) {
+        let weight = ap.0[3] as f64 / 255.0;
+        if weight <= 0.0 { continue; }
+        weight_sum += weight;
         for c in 0..3 {
-            let b = bp.0[c] as f64;
-            let a = ap.0[c] as f64;
+            let b = bp.0[c] as f64 * weight;
+            let a = ap.0[c] as f64 * weight;
             bsum[c] += b;
-            bsq[c] += b * b;
+            bsq[c] += bp.0[c] as f64 * b;
             asum[c] += a;
-            asq[c] += a * a;
+            asq[c] += ap.0[c] as f64 * a;
         }
     }
-    let bmean = [0usize, 1, 2].map(|c| bsum[c] / n);
-    let bstd = [0usize, 1, 2].map(|c| (bsq[c] / n - bmean[c] * bmean[c]).max(0.0).sqrt().max(1e-3));
-    let amean = [0usize, 1, 2].map(|c| asum[c] / n);
-    let astd = [0usize, 1, 2].map(|c| (asq[c] / n - amean[c] * amean[c]).max(0.0).sqrt().max(1e-3));
+    if weight_sum <= 1e-9 {
+        // Fully transparent reference image: nothing meaningful to transfer.
+        return base.clone();
+    }
+    let bmean = [0usize, 1, 2].map(|c| bsum[c] / weight_sum);
+    let bstd = [0usize, 1, 2].map(|c| (bsq[c] / weight_sum - bmean[c] * bmean[c]).max(0.0).sqrt().max(1e-3));
+    let amean = [0usize, 1, 2].map(|c| asum[c] / weight_sum);
+    let astd = [0usize, 1, 2].map(|c| (asq[c] / weight_sum - amean[c] * amean[c]).max(0.0).sqrt().max(1e-3));
     let mut out = base.clone();
     let s = strength as f64;
     for (bp, op) in base.pixels().zip(out.pixels_mut()) {
@@ -626,10 +679,12 @@ fn compose_underlay(base: &RgbaImage, art: &RgbaImage, strength: f32) -> RgbaIma
     let art = resize_art(art, w, h);
     let mut out = base.clone();
     for ((bp, ap), op) in base.pixels().zip(art.pixels()).zip(out.pixels_mut()) {
+        let alpha = ap.0[3] as f32 / 255.0;
+        let mix = strength * alpha;
         for c in 0..3 {
             let b = bp.0[c] as f32;
             let a = ap.0[c] as f32;
-            op.0[c] = (b + (a - b) * strength).round().clamp(0.0, 255.0) as u8;
+            op.0[c] = (b + (a - b) * mix).round().clamp(0.0, 255.0) as u8;
         }
     }
     out
@@ -665,10 +720,12 @@ fn compose_decal(base: &RgbaImage, art: &RgbaImage, opts: ComposeOptions) -> Rgb
             let bp = base.get_pixel(x, y);
             let ap = decal.get_pixel(dx, dy);
             let mut px = *bp;
+            let alpha = ap.0[3] as f32 / 255.0;
+            let mix = opts.strength.clamp(0.0, 1.0) * feather * alpha;
             for c in 0..3 {
                 let b = bp.0[c] as f32;
                 let a = ap.0[c] as f32;
-                px.0[c] = (b + (a - b) * opts.strength * feather).round().clamp(0.0, 255.0) as u8;
+                px.0[c] = (b + (a - b) * mix).round().clamp(0.0, 255.0) as u8;
             }
             out.put_pixel(x, y, px);
         }
@@ -776,7 +833,7 @@ fn discover_slots(data: &Path, tank: &str) -> Result<Vec<SlotDto>> {
 // ---------------------------------------------------------------------------
 
 /// 扫描游戏目录里的坦克（有漫反射贴图的才算可改）。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn tank_list(root: String) -> Result<Vec<TankDto>, String> {
     let tanks_dir = data_dir(&root).join("3d").join("Tanks");
     if !tanks_dir.is_dir() {
@@ -814,14 +871,14 @@ pub fn tank_list(root: String) -> Result<Vec<TankDto>, String> {
 }
 
 /// 列出某辆坦克的可替换贴图槽位（按真实文件扫描）。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn tank_slots(root: String, tank: String) -> Result<Vec<SlotDto>, String> {
     let data = data_dir(&root);
     discover_slots(&data, &tank).map_err(|e| format!("{e:#}"))
 }
 
 /// 生成槽位缩略图（base64 PNG），用于界面预览。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn texture_preview(root: String, rel_path: String) -> Result<String, String> {
     let rel = sanitize_rel(&rel_path).map_err(|e| format!("{e:#}"))?;
     let full = data_dir(&root).join(&rel);
@@ -839,8 +896,70 @@ pub fn texture_preview(root: String, rel_path: String) -> Result<String, String>
     Ok(B64.encode(buffer.into_inner()))
 }
 
-/// 用一张 PNG 替换指定槽位：按原文件格式编码 → DVPL 封装 → 备份 → 写盘。
-#[tauri::command]
+fn unique_slot_defs<'a>(discovered: &'a [SlotDto], slots: &[String]) -> Result<Vec<&'a SlotDto>, String> {
+    if slots.is_empty() {
+        return Err("请至少选择一个要替换的槽位。".into());
+    }
+    let mut missing = Vec::new();
+    for slot in slots {
+        if !missing.contains(slot) && !discovered.iter().any(|item| &item.slot == slot) {
+            missing.push(slot.clone());
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!("这些槽位在这辆坦克上不存在：{}。请刷新槽位列表后再试。", missing.join("、")));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut defs = Vec::new();
+    for slot in slots {
+        if seen.insert(slot.as_str()) {
+            if let Some(def) = discovered.iter().find(|item| &item.slot == slot) {
+                defs.push(def);
+            }
+        }
+    }
+    Ok(defs)
+}
+
+fn resize_for_slot(img: &RgbaImage, def: &SlotDto, size: Option<u32>) -> Result<RgbaImage> {
+    validate_output_size(size)?;
+    let (width, height) = match size {
+        Some(value) => (value, value),
+        None => {
+            validate_dimensions(def.width, def.height)?;
+            (def.width, def.height)
+        }
+    };
+    if img.width() == width && img.height() == height {
+        Ok(img.clone())
+    } else {
+        Ok(image::imageops::resize(img, width, height, FilterType::Lanczos3))
+    }
+}
+
+fn encode_texture_payload(def: &SlotDto, full: &Path, img: &RgbaImage) -> Result<Vec<u8>> {
+    validate_dimensions(img.width(), img.height())?;
+    let bytes = read_dvpl(full)?;
+    let encoded = if def.kind == "pvr" {
+        let info = parse_pvr(&bytes)?;
+        build_pvr(&info, img)?
+    } else {
+        let info = parse_dds(&bytes)?;
+        build_dds(img, info.format)?
+    };
+    dvpl::pack(&encoded).context("无法封装 DVPL")
+}
+
+fn commit_texture_plan(plan: Vec<(PathBuf, Vec<u8>)>) -> Result<Vec<String>, String> {
+    let backups = resourcefs::write_files_atomic(&plan)
+        .map_err(|e| format!("写入贴图失败，已回滚已写入的槽位：{e:#}"))?;
+    Ok(backups.into_iter().map(|path| {
+        path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
+    }).collect())
+}
+
+/// 用一张图片替换指定槽位：全部槽位先编码完成，再一次性提交（失败回滚）。
+#[tauri::command(async)]
 pub fn texture_apply(
     root: String,
     tank: String,
@@ -848,87 +967,35 @@ pub fn texture_apply(
     png_path: String,
     size: Option<u32>,
 ) -> Result<ApplyResult, String> {
-    if crate::commands::runtime::is_game_running() {
-        return Err("请先关闭《坦克世界闪击战》再替换贴图。".into());
-    }
+    crate::commands::runtime::ensure_game_stopped()?;
+    validate_output_size(size).map_err(|e| format!("{e:#}"))?;
     let tank = sanitize_tank(&tank).map_err(|e| format!("{e:#}"))?;
     let data = data_dir(&root);
-    let source = image::ImageReader::open(&png_path)
-        .map_err(|e| format!("无法打开图片 {png_path}：{e}"))?
-        .decode()
-        .map_err(|e| format!("无法解码图片 {png_path}：{e}"))?
-        .to_rgba8();
-
     let discovered = discover_slots(&data, &tank).map_err(|e| format!("{e:#}"))?;
-    if slots.is_empty() {
-        return Err("请至少选择一个要替换的槽位。".into());
-    }
-    // 先整体校验：任何一个请求的槽位不存在都直接报错，避免只写入一部分就中断。
-    let missing: Vec<String> = slots
-        .iter()
-        .filter(|slot| !discovered.iter().any(|s| &s.slot == *slot))
-        .cloned()
-        .collect();
-    if !missing.is_empty() {
-        return Err(format!(
-            "这些槽位在这辆坦克上不存在：{}。请刷新槽位列表后再试。",
-            missing.join("、")
-        ));
-    }
+    let defs = unique_slot_defs(&discovered, &slots)?;
+    let source = load_art(&png_path).map_err(|e| format!("{e:#}"))?;
 
-    let mut applied = Vec::new();
-    let mut backups = Vec::new();
-    for slot in &slots {
-        let Some(def) = discovered.iter().find(|s| &s.slot == slot) else {
-            continue;
-        };
+    let mut plan = Vec::with_capacity(defs.len());
+    let mut applied = Vec::with_capacity(defs.len());
+    for def in defs {
         let full = data.join(&def.rel_path);
-
-        let target = match size {
-            Some(value) if value >= 4 && value <= 8192 => value,
-            Some(_) => return Err("尺寸必须在 4 到 8192 之间。".into()),
-            None => def.width.max(def.height).clamp(4, 8192),
-        };
-        let square = resize_square(&source, target);
-
-        let encoded = if def.kind == "pvr" {
-            let info = read_dvpl(&full)
-                .and_then(|bytes| parse_pvr(&bytes))
-                .map_err(|e| format!("{e:#}"))?;
-            build_pvr(&info, &square).map_err(|e| format!("{e:#}"))?
-        } else {
-            let info = read_dvpl(&full)
-                .and_then(|bytes| parse_dds(&bytes))
-                .map_err(|e| format!("{e:#}"))?;
-            build_dds(&square, info.format).map_err(|e| format!("{e:#}"))?
-        };
-        let packed = dvpl::pack(&encoded).map_err(|e| format!("无法封装 DVPL：{e}"))?;
-
-        if full.is_file() {
-            let backup = super::voice::backup_file(&full).map_err(|e| format!("{e:#}"))?;
-            backups.push(backup.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
-        }
-        if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("无法创建目录 {}：{e}", parent.display()))?;
-        }
-        resourcefs::write_atomic(&full, &packed).map_err(|e| format!("无法写入 {}：{e}", full.display()))?;
+        let resized = resize_for_slot(&source, def, size).map_err(|e| format!("槽位 {}：{e:#}", def.slot))?;
+        let packed = encode_texture_payload(def, &full, &resized).map_err(|e| format!("槽位 {}：{e:#}", def.slot))?;
         applied.push(AppliedSlot {
-            slot: slot.clone(),
+            slot: def.slot.clone(),
             rel_path: def.rel_path.clone(),
             bytes: packed.len() as u64,
-            width: target,
-            height: target,
+            width: resized.width(),
+            height: resized.height(),
         });
+        plan.push((full, packed));
     }
-    if applied.is_empty() {
-        return Err("所选槽位在这辆坦克上不存在，请先刷新槽位列表。".into());
-    }
+    let backups = commit_texture_plan(plan)?;
     Ok(ApplyResult { applied, backups })
 }
 
-/// 列出所有可恢复的贴图备份。
-/// 每个原始文件只保留最近 `keep` 份备份，其余删除；返回删除数量。
-#[tauri::command]
+/// 清理旧备份：每个文件保留最早的原版备份和最近 `keep - 1` 份备份。
+#[tauri::command(async)]
 pub fn texture_backups_prune(root: String, keep: u32) -> Result<usize, String> {
     let base = data_dir(&root).join("3d").join("Tanks");
     let mut out = Vec::new();
@@ -940,8 +1007,12 @@ pub fn texture_backups_prune(root: String, keep: u32) -> Result<usize, String> {
     }
     let mut removed = 0usize;
     for (_rel, mut items) in groups {
-        items.sort_by(|a, b| b.stamp.cmp(&a.stamp).then_with(|| b.backup_rel.cmp(&a.backup_rel)));
-        for item in items.iter().skip(keep) {
+        items.sort_by(|a, b| (a.stamp, a.seq, &a.backup_rel).cmp(&(b.stamp, b.seq, &b.backup_rel)));
+        if items.len() <= keep {
+            continue;
+        }
+        let remove_end = items.len() - (keep - 1);
+        for item in items.iter().take(remove_end).skip(1) {
             let path = base.join(&item.backup_rel);
             match fs::remove_file(&path) {
                 Ok(()) => removed += 1,
@@ -952,43 +1023,49 @@ pub fn texture_backups_prune(root: String, keep: u32) -> Result<usize, String> {
     Ok(removed)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn texture_backups(root: String) -> Result<Vec<BackupDto>, String> {
     let base = data_dir(&root).join("3d").join("Tanks");
     let mut out = Vec::new();
     collect_backups(&base, &base, &mut out);
-    out.sort_by(|a, b| b.stamp.cmp(&a.stamp));
+    out.sort_by(|a, b| (b.stamp, b.seq, &b.backup_rel).cmp(&(a.stamp, a.seq, &a.backup_rel)));
     Ok(out)
 }
 
-/// 从最新备份恢复一个贴图文件。
-#[tauri::command]
-pub fn texture_restore(root: String, rel_path: String) -> Result<String, String> {
-    if crate::commands::runtime::is_game_running() {
-        return Err("请先关闭《坦克世界闪击战》再恢复贴图。".into());
-    }
+/// 从指定备份恢复；未指定时取最新备份。恢复前会备份当前文件。
+#[tauri::command(async)]
+pub fn texture_restore(root: String, rel_path: String, backup_rel: Option<String>) -> Result<String, String> {
+    crate::commands::runtime::ensure_game_stopped()?;
     let rel = sanitize_rel(&rel_path).map_err(|e| format!("{e:#}"))?;
-    let full = data_dir(&root).join(rel);
-    let (Some(parent), Some(name)) = (full.parent(), full.file_name()) else {
+    let data = data_dir(&root);
+    let full = data.join(rel);
+    let (Some(parent), Some(_name)) = (full.parent(), full.file_name()) else {
         return Err("无效的恢复路径。".into());
     };
-    let prefix = format!("{}.bak_", name.to_string_lossy());
-    let mut backups: Vec<(u64, PathBuf)> = fs::read_dir(parent)
-        .map_err(|e| format!("无法读取 {}：{e}", parent.display()))?
-        .flatten()
-        .filter_map(|entry| {
-            let file_name = entry.file_name().to_string_lossy().to_string();
-            let rest = file_name.strip_prefix(&prefix)?;
-            let stamp = rest.split('_').next()?.parse::<u64>().ok()?;
-            Some((stamp, entry.path()))
-        })
-        .collect();
-    backups.sort_by(|a, b| b.0.cmp(&a.0));
-    let Some((_, latest)) = backups.into_iter().next() else {
-        return Err("没有找到该文件的备份。".into());
+    let entries = super::voice::backup_entries(&full);
+    let selected = match backup_rel {
+        Some(requested) => {
+            let wanted = data.join(sanitize_rel(&requested).map_err(|e| format!("{e:#}"))?);
+            if wanted.parent() != Some(parent) {
+                return Err("指定的备份不属于该贴图。".into());
+            }
+            entries.iter()
+                .find(|(_, _, path)| path == &wanted)
+                .map(|(_, _, path)| path.clone())
+                .ok_or_else(|| format!("没有找到指定备份：{requested}"))?
+        }
+        None => entries.last().map(|(_, _, path)| path.clone())
+            .ok_or_else(|| "没有找到该文件的备份。".to_string())?,
     };
-    resourcefs::copy_atomic(&latest, &full).map_err(|e| format!("无法恢复：{e}"))?;
-    Ok(latest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
+    let same = match (fs::read(&full), fs::read(&selected)) {
+        (Ok(current), Ok(backup)) => current == backup,
+        _ => false,
+    };
+    if !same {
+        if full.is_file() { super::voice::backup_file(&full).map_err(|e| format!("{e:#}"))?; }
+        resourcefs::copy_atomic(&selected, &full).map_err(|e| format!("无法恢复：{e}"))?;
+    }
+    Ok(selected.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
 }
 
 // ---------------------------------------------------------------------------
@@ -1054,7 +1131,7 @@ fn load_slot_base(full: &Path, rel: &str) -> Result<RgbaImage> {
 }
 
 /// 合成预览：返回合成结果的缩略 PNG（base64），供界面实时显示。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn texture_compose_preview(
     root: String,
     rel_path: String,
@@ -1086,7 +1163,7 @@ pub fn texture_compose_preview(
 }
 
 /// 合成并应用：把导入图片按效果融合进贴图后写回（原文件自动备份）。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn texture_apply_composed(
     root: String,
     tank: String,
@@ -1099,9 +1176,8 @@ pub fn texture_apply_composed(
     center_y: f64,
     scale: f64,
 ) -> Result<ApplyResult, String> {
-    if crate::commands::runtime::is_game_running() {
-        return Err("请先关闭《坦克世界闪击战》再替换贴图。".into());
-    }
+    crate::commands::runtime::ensure_game_stopped()?;
+    validate_output_size(size).map_err(|e| format!("{e:#}"))?;
     let effect = parse_effect(&effect).map_err(|e| format!("{e:#}"))?;
     let opts = ComposeOptions {
         strength: strength as f32,
@@ -1113,68 +1189,31 @@ pub fn texture_apply_composed(
     let data = data_dir(&root);
     let art = cached_load_art(&png_path).map_err(|e| format!("{e:#}"))?;
     let discovered = discover_slots(&data, &tank).map_err(|e| format!("{e:#}"))?;
-    if slots.is_empty() {
-        return Err("请至少选择一个要替换的槽位。".into());
-    }
-    let missing: Vec<String> = slots
-        .iter()
-        .filter(|slot| !discovered.iter().any(|s| &s.slot == *slot))
-        .cloned()
-        .collect();
-    if !missing.is_empty() {
-        return Err(format!("这些槽位在这辆坦克上不存在：{}。请刷新槽位列表后再试。", missing.join("、")));
-    }
+    let defs = unique_slot_defs(&discovered, &slots)?;
 
-    let mut applied = Vec::new();
-    let mut backups = Vec::new();
-    for slot in &slots {
-        let Some(def) = discovered.iter().find(|s| &s.slot == slot) else {
-            continue;
-        };
+    let mut applied = Vec::with_capacity(defs.len());
+    let mut plan = Vec::with_capacity(defs.len());
+    for def in defs {
         let full = data.join(&def.rel_path);
         let base = load_slot_base(&full, &def.rel_path).map_err(|e| format!("{e:#}"))?;
         let composed = compose_texture(&base, &art, effect, opts);
-        let target = match size {
-            Some(value) if value >= 4 && value <= 8192 => value,
-            Some(_) => return Err("尺寸必须在 4 到 8192 之间。".into()),
-            None => def.width.max(def.height).clamp(4, 8192),
-        };
-        let square = resize_square(&composed, target);
-
-        let encoded = if def.kind == "pvr" {
-            let info = read_dvpl(&full)
-                .and_then(|b| parse_pvr(&b))
-                .map_err(|e| format!("{e:#}"))?;
-            build_pvr(&info, &square).map_err(|e| format!("{e:#}"))?
-        } else {
-            let info = read_dvpl(&full)
-                .and_then(|b| parse_dds(&b))
-                .map_err(|e| format!("{e:#}"))?;
-            build_dds(&square, info.format).map_err(|e| format!("{e:#}"))?
-        };
-        let packed = dvpl::pack(&encoded).map_err(|e| format!("无法封装 DVPL：{e}"))?;
-
-        if full.is_file() {
-            let backup = super::voice::backup_file(&full).map_err(|e| format!("{e:#}"))?;
-            backups.push(backup.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
-        }
-        if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("无法创建目录 {}：{e}", parent.display()))?;
-        }
-        resourcefs::write_atomic(&full, &packed).map_err(|e| format!("无法写入 {}：{e}", full.display()))?;
+        let resized = resize_for_slot(&composed, def, size).map_err(|e| format!("槽位 {}：{e:#}", def.slot))?;
+        let packed = encode_texture_payload(def, &full, &resized).map_err(|e| format!("槽位 {}：{e:#}", def.slot))?;
         applied.push(AppliedSlot {
-            slot: slot.clone(),
+            slot: def.slot.clone(),
             rel_path: def.rel_path.clone(),
             bytes: packed.len() as u64,
-            width: target,
-            height: target,
+            width: resized.width(),
+            height: resized.height(),
         });
+        plan.push((full, packed));
     }
+    let backups = commit_texture_plan(plan)?;
     Ok(ApplyResult { applied, backups })
 }
 
 /// 导出整张贴图为 PNG 模板，供用户在外部工具里编辑。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn texture_export_template(root: String, rel_path: String, out_path: String) -> Result<u64, String> {
     let rel = sanitize_rel(&rel_path).map_err(|e| format!("{e:#}"))?;
     let full = data_dir(&root).join(&rel);
@@ -1184,7 +1223,7 @@ pub fn texture_export_template(root: String, rel_path: String, out_path: String)
 }
 
 /// 导出合成后的整张贴图为 PNG（原尺寸），方便预览或分享。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn texture_export_composed(
     root: String,
     rel_path: String,
@@ -1391,6 +1430,27 @@ mod tests {
         // 强度 0 时三种效果都应接近原图。
         for effect in [ComposeEffect::Color, ComposeEffect::Underlay, ComposeEffect::Decal] {
             assert_eq!(compose_texture(&base, &art, effect, opts(0.0)), base);
+        }
+    }
+
+    #[test]
+    fn truncated_dx10_header_is_rejected_instead_of_panicking() {
+        let mut data = vec![0u8; 140];
+        data[0..4].copy_from_slice(DDS_MAGIC);
+        data[4..8].copy_from_slice(&124u32.to_le_bytes());
+        data[84..88].copy_from_slice(b"DX10");
+        let error = parse_dds(&data).unwrap_err().to_string();
+        assert!(error.contains("DX10"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn transparent_reference_pixels_do_not_change_composition() {
+        let mut base = RgbaImage::from_pixel(8, 8, image::Rgba([40, 80, 120, 255]));
+        base.put_pixel(0, 0, image::Rgba([200, 100, 50, 255]));
+        let art = RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 0]));
+        let opts = ComposeOptions { strength: 1.0, center_x: 0.5, center_y: 0.5, scale: 0.5 };
+        for effect in [ComposeEffect::Color, ComposeEffect::Underlay, ComposeEffect::Decal] {
+            assert_eq!(compose_texture(&base, &art, effect, opts), base, "effect {effect:?} must ignore hidden RGB");
         }
     }
 }

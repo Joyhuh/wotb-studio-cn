@@ -56,18 +56,40 @@ fn runtime_root(state: &State<AppState>) -> Result<PathBuf, String> {
 fn options_path(state: &State<AppState>) -> Result<PathBuf, String> { Ok(runtime_root(state)?.join("ExportedOptions.yaml")) }
 fn cache_path(state: &State<AppState>) -> Result<PathBuf, String> { Ok(runtime_root(state)?.join("shader_cache")) }
 
-pub(crate) fn is_game_running() -> bool {
+/// Enumerate running game processes. Errors are returned instead of being
+/// treated as "not running": write paths must fail closed when the process
+/// table cannot be queried.
+pub(crate) fn is_game_running() -> Result<bool, String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        Command::new("tasklist").creation_flags(0x08000000).args(["/FI", "IMAGENAME eq wotblitz.exe", "/FO", "CSV", "/NH"])
-            .output().ok().map(|output| String::from_utf8_lossy(&output.stdout).to_ascii_lowercase().contains("wotblitz.exe")).unwrap_or(false)
+        let output = Command::new("tasklist")
+            .creation_flags(0x08000000)
+            .args(["/FO", "CSV", "/NH"])
+            .output()
+            .map_err(|error| format!("无法查询游戏进程，请确认系统 tasklist 可用：{error}"))?;
+        if !output.status.success() {
+            return Err("无法查询游戏进程（tasklist 返回失败），已拒绝写入游戏目录。".into());
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        Ok(text.lines().any(|line| {
+            let image = line.split(',').next().unwrap_or("").trim().trim_matches('"');
+            image.eq_ignore_ascii_case("wotblitz.exe") || image.eq_ignore_ascii_case("TanksBlitz.exe")
+        }))
     }
     #[cfg(not(windows))]
-    { false }
+    { Ok(false) }
 }
 
-fn require_stopped() -> Result<(), String> { if is_game_running() { Err("World of Tanks Blitz must be closed for this operation.".into()) } else { Ok(()) } }
+pub(crate) fn ensure_game_stopped() -> Result<(), String> {
+    if is_game_running()? {
+        Err("请先关闭《坦克世界闪击战》（wotblitz.exe / TanksBlitz.exe）再执行写入操作。".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn require_stopped() -> Result<(), String> { ensure_game_stopped() }
 
 fn read_options(path: &Path) -> Result<serde_yaml::Value, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -90,15 +112,13 @@ fn validate_graphics(key: &str, value: &str) -> Result<(), String> {
 }
 
 fn backup_file(path: &Path) -> Result<PathBuf, String> {
-    let backup = path.with_file_name(format!("ExportedOptions.yaml.backup.{}", now_stamp()));
-    fs::copy(path, &backup).map_err(|e| format!("backup {}: {e}", path.display()))?;
-    Ok(backup)
+    resourcefs::backup_file(path).map_err(|e| format!("backup {}: {e}", path.display()))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn runtime_get_path(state: State<AppState>) -> Option<String> { state.runtime_root.lock().unwrap().as_ref().map(|p| p.to_string_lossy().into_owned()) }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn runtime_set_path(path: String, state: State<AppState>) -> Result<(), String> {
     let root = PathBuf::from(path);
     if !root.is_dir() || !root.join("ExportedOptions.yaml").is_file() { return Err("Select the DAVAProject directory containing ExportedOptions.yaml.".into()); }
@@ -106,7 +126,7 @@ pub fn runtime_set_path(path: String, state: State<AppState>) -> Result<(), Stri
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn graphics_load(state: State<AppState>) -> Result<GraphicsOptionsDto, String> {
     let path = options_path(&state)?;
     let all = string_options(&read_options(&path)?);
@@ -118,7 +138,7 @@ pub fn graphics_load(state: State<AppState>) -> Result<GraphicsOptionsDto, Strin
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn graphics_save(options: GraphicsSaveDto, state: State<AppState>) -> Result<String, String> {
     require_stopped()?;
     for (key, value) in &options.values { validate_graphics(key, value)?; }
@@ -131,10 +151,8 @@ pub fn graphics_save(options: GraphicsSaveDto, state: State<AppState>) -> Result
         map.insert(serde_yaml::Value::String("string".into()), serde_yaml::Value::String(value));
     }
     let backup = backup_file(&path)?;
-    let temp = path.with_extension("yaml.tmp");
-    fs::write(&temp, serde_yaml::to_string(&root).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    fs::remove_file(&path).map_err(|e| e.to_string())?;
-    if let Err(error) = fs::rename(&temp, &path) { let _ = fs::copy(&backup, &path); return Err(error.to_string()); }
+    let yaml = serde_yaml::to_string(&root).map_err(|e| e.to_string())?;
+    resourcefs::write_atomic(&path, yaml.as_bytes()).map_err(|e| format!("保存配置失败：{e}"))?;
     Ok(backup.file_name().unwrap_or_default().to_string_lossy().into_owned())
 }
 
@@ -152,30 +170,33 @@ fn list_named_backups(root: &Path, prefix: &str) -> Result<Vec<BackupDto>, Strin
 }
 
 fn safe_child(root: &Path, id: &str, prefix: &str) -> Result<PathBuf, String> {
-    if id.is_empty() || !id.starts_with(prefix) || Path::new(id).components().count() != 1 { return Err("Invalid backup or cache identifier.".into()); }
+    let mut components = Path::new(id).components();
+    let single_normal = matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none();
+    if id.is_empty() || !id.starts_with(prefix) || !single_normal { return Err("Invalid backup or cache identifier.".into()); }
     Ok(root.join(id))
 }
 
-#[tauri::command]
-pub fn graphics_backups(state: State<AppState>) -> Result<Vec<BackupDto>, String> { list_named_backups(&runtime_root(&state)?, "ExportedOptions.yaml.backup.") }
+#[tauri::command(async)]
+pub fn graphics_backups(state: State<AppState>) -> Result<Vec<BackupDto>, String> { list_named_backups(&runtime_root(&state)?, "ExportedOptions.yaml.bak_") }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn graphics_restore(id: String, state: State<AppState>) -> Result<(), String> {
     require_stopped()?;
     let root = runtime_root(&state)?;
-    let source = safe_child(&root, &id, "ExportedOptions.yaml.backup.")?;
+    let source = safe_child(&root, &id, "ExportedOptions.yaml.bak_")?;
+    if !source.is_file() { return Err("配置备份不存在。".into()); }
     let target = root.join("ExportedOptions.yaml");
-    backup_file(&target)?;
-    fs::copy(source, target).map_err(|e| e.to_string())?;
+    if target.is_file() { backup_file(&target)?; }
+    resourcefs::copy_atomic(&source, &target).map_err(|e| format!("还原配置失败：{e}"))?;
     Ok(())
 }
 
-#[tauri::command]
-pub fn game_process_status() -> ProcessStatusDto { ProcessStatusDto { running: is_game_running() } }
+#[tauri::command(async)]
+pub fn game_process_status() -> ProcessStatusDto { ProcessStatusDto { running: is_game_running().unwrap_or(true) } }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn game_launch(state: State<AppState>) -> Result<(), String> {
-    if is_game_running() { return Err("World of Tanks Blitz is already running.".into()); }
+    if is_game_running()? { return Err("World of Tanks Blitz is already running.".into()); }
     let root = state.game_root.lock().unwrap().clone().ok_or("No game installation selected.")?;
     let executable = ["wotblitz.exe", "TanksBlitz.exe"].iter().map(|name| root.join(name)).find(|p| p.is_file()).ok_or("Game executable not found.")?;
     Command::new(executable).current_dir(root).spawn().map_err(|e| e.to_string())?;
@@ -191,7 +212,7 @@ fn cache_entry_path(state: &State<AppState>, id: &str) -> Result<PathBuf, String
 
 fn preview_hex(bytes: &[u8]) -> String { bytes.iter().take(64).map(|byte| format!("{byte:02X}")).collect::<Vec<_>>().join(" ") }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn shader_cache_scan(state: State<AppState>) -> Result<Vec<CacheEntryDto>, String> {
     let root = cache_path(&state)?;
     if !root.exists() { fs::create_dir_all(&root).map_err(|e| e.to_string())?; }
@@ -207,10 +228,10 @@ pub fn shader_cache_scan(state: State<AppState>) -> Result<Vec<CacheEntryDto>, S
     Ok(entries)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn shader_cache_preview(id: String, state: State<AppState>) -> Result<String, String> { Ok(preview_hex(&fs::read(cache_entry_path(&state, &id)?).map_err(|e| e.to_string())?)) }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn shader_cache_export(id: String, destination: String, state: State<AppState>) -> Result<(), String> {
     let source = cache_entry_path(&state, &id)?;
     let destination = PathBuf::from(destination);
@@ -218,7 +239,7 @@ pub fn shader_cache_export(id: String, destination: String, state: State<AppStat
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn shader_cache_compare(a: String, b: String, state: State<AppState>) -> Result<CacheCompareDto, String> {
     let left = fs::read(cache_entry_path(&state, &a)?).map_err(|e| e.to_string())?;
     let right = fs::read(cache_entry_path(&state, &b)?).map_err(|e| e.to_string())?;
@@ -228,7 +249,7 @@ pub fn shader_cache_compare(a: String, b: String, state: State<AppState>) -> Res
     Ok(CacheCompareDto { equal: first.is_none(), size_a: left.len() as u64, size_b: right.len() as u64, differing_bytes, first_difference: first })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn shader_cache_clear(state: State<AppState>) -> Result<String, String> {
     require_stopped()?;
     clear_cache_at(&runtime_root(&state)?)
@@ -239,7 +260,10 @@ fn clear_cache_at(root: &Path) -> Result<String, String> {
     let id = unique_backup_name(root, "shader_cache.backup.");
     let backup = root.join(&id);
     if cache.exists() { fs::rename(&cache, &backup).map_err(|e| e.to_string())?; }
-    fs::create_dir_all(cache).map_err(|e| e.to_string())?;
+    if let Err(error) = fs::create_dir_all(&cache) {
+        if backup.exists() { let _ = fs::rename(&backup, &cache); }
+        return Err(error.to_string());
+    }
     Ok(id)
 }
 
@@ -255,10 +279,10 @@ fn unique_backup_name(root: &Path, prefix: &str) -> String {
     candidate
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn shader_cache_backups(state: State<AppState>) -> Result<Vec<BackupDto>, String> { list_named_backups(&runtime_root(&state)?, "shader_cache.backup.") }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn shader_cache_restore(id: String, state: State<AppState>) -> Result<(), String> {
     require_stopped()?;
     let root = runtime_root(&state)?;
@@ -269,15 +293,24 @@ fn restore_cache_at(root: &Path, id: &str) -> Result<(), String> {
     let backup = safe_child(&root, &id, "shader_cache.backup.")?;
     if !backup.is_dir() { return Err("Shader cache backup not found.".into()); }
     let cache = root.join("shader_cache");
-    if cache.exists() {
-        let displaced = unique_backup_name(root, "shader_cache.backup.");
-        fs::rename(&cache, root.join(&displaced)).map_err(|e| e.to_string())?;
+    let displaced = if cache.exists() {
+        let displaced_id = unique_backup_name(root, "shader_cache.backup.");
+        let displaced_path = root.join(displaced_id);
+        fs::rename(&cache, &displaced_path).map_err(|e| e.to_string())?;
+        Some(displaced_path)
+    } else {
+        None
+    };
+    if let Err(error) = fs::rename(&backup, &cache) {
+        if let Some(displaced_path) = displaced {
+            let _ = fs::rename(&displaced_path, &cache);
+        }
+        return Err(error.to_string());
     }
-    fs::rename(backup, cache).map_err(|e| e.to_string())?;
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn shader_cache_delete_backup(id: String, state: State<AppState>) -> Result<(), String> {
     require_stopped()?;
     let backup = safe_child(&runtime_root(&state)?, &id, "shader_cache.backup.")?;

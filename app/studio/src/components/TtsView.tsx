@@ -109,10 +109,6 @@ export default function TtsView({
   }, []);
 
   async function generate() {
-    if (running) {
-      onStatus("游戏正在运行，请先关闭游戏再导入语音包。");
-      return;
-    }
     if (!refAudio) {
       onStatus("请先选择参考音频（用来克隆音色）。");
       return;
@@ -266,7 +262,7 @@ export default function TtsView({
           <button className="tts-btn primary" disabled={busy} onClick={() => void generate()}>
             {busy ? "生成中…" : "生成语音"}
           </button>
-          {running && <p className="tts-warn">游戏正在运行，生成后仍可试听，但导入前请先关闭游戏。</p>}
+          {running && <p className="tts-warn">生成和试听不会写入游戏目录；把音频导入游戏前请先关闭游戏。</p>}
         </section>
       </div>
 

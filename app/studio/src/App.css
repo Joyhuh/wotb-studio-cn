@@ -152,6 +152,10 @@ button:disabled { cursor: not-allowed; opacity: .42; }
 .texture-slot-info .modified-note { color: #f4c15d; }
 .backup-list { margin-top: 8px; }
 .backup-list code { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.backup-meta { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.backup-meta small { color: var(--muted); font-size: 10px; }
+.texture-slot.advanced { border-color: rgba(244,193,93,.28); }
+.advanced-tag { margin-left: 6px; padding: 1px 5px; border-radius: 999px; color: #f4c15d; background: rgba(244,193,93,.1); font: normal 10px/1.4 ui-sans-serif, system-ui, sans-serif; white-space: nowrap; }
 .composed-preview { margin: 10px 0 4px; display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
 .composed-preview img { width: 256px; height: 256px; border-radius: 7px; border: 1px solid var(--border); background: #0b1119; }
 .composed-preview small { color: var(--muted); }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 
@@ -56,6 +56,8 @@ function VoiceCraftView({ gamePath, running, onStatus }: VoiceCraftViewProps) {
   const [edits, setEdits] = useState<Record<number, Edit>>({});
   const [notes, setNotes] = useState<Record<string, string>>(loadNotes);
   const [busy, setBusy] = useState(false);
+  const [slotsLoading, setSlotsLoading] = useState(false);
+  const slotRequest = useRef(0);
 
   const noteKey = (index: number) => `${templateLang}:${index}`;
 
@@ -93,12 +95,22 @@ function VoiceCraftView({ gamePath, running, onStatus }: VoiceCraftViewProps) {
 
   const loadSlots = useCallback(
     async (lang: string) => {
-      if (!gamePath) return;
+      if (!gamePath) {
+        setSlots([]);
+        setSlotsLoading(false);
+        return;
+      }
+      const token = ++slotRequest.current;
+      setSlotsLoading(true);
       try {
-        setSlots(await invoke<CraftSlotDto[]>("voice_craft_slots", { root: gamePath, lang }));
+        const list = await invoke<CraftSlotDto[]>("voice_craft_slots", { root: gamePath, lang });
+        if (token === slotRequest.current) setSlots(list);
       } catch (error) {
+        if (token !== slotRequest.current) return;
         onStatus(String(error));
         setSlots([]);
+      } finally {
+        if (token === slotRequest.current) setSlotsLoading(false);
       }
     },
     [gamePath, onStatus],
@@ -106,22 +118,25 @@ function VoiceCraftView({ gamePath, running, onStatus }: VoiceCraftViewProps) {
 
   useEffect(() => {
     setEdits({});
+    setSlots([]);
     void loadSlots(templateLang);
+    return () => { slotRequest.current += 1; };
   }, [templateLang, loadSlots]);
 
   const changeTemplate = (lang: string) => {
+    if (busy || slotsLoading) return;
     if (Object.keys(edits).length > 0 && !window.confirm("切换基础语音会清空当前的自定义修改，继续？")) return;
     setTemplateLang(lang);
   };
 
-  const setEdit = (index: number, edit: Edit) => setEdits((current) => ({ ...current, [index]: edit }));
+  const setEdit = (index: number, edit: Edit) => { if (!busy) setEdits((current) => ({ ...current, [index]: edit })); };
 
   const clearEdit = (index: number) =>
-    setEdits((current) => {
+    { if (busy) return; setEdits((current) => {
       const next = { ...current };
       delete next[index];
       return next;
-    });
+    }); };
 
   const borrow = (index: number, sourceLang: string) => {
     if (!sourceLang) return;
@@ -130,7 +145,8 @@ function VoiceCraftView({ gamePath, running, onStatus }: VoiceCraftViewProps) {
   };
 
   const importWem = async (index: number) => {
-    const file = await open({ multiple: false, filters: [{ name: "Wwise 媒体", extensions: ["wem", "wav", "bnk"] }] });
+    if (busy) return;
+    const file = await open({ multiple: false, filters: [{ name: "Wwise 编码媒体", extensions: ["wem"] }] });
     if (!file || Array.isArray(file)) return;
     const name = file.split(/[\\/]/).pop() ?? file;
     setEdit(index, { kind: "wem", source: file, label: name });
@@ -138,7 +154,7 @@ function VoiceCraftView({ gamePath, running, onStatus }: VoiceCraftViewProps) {
 
   /// 导出这一条的原始音频（.wem），用来试听确认序号对应的台词。
   const exportMedia = async (index: number) => {
-    if (!gamePath) {
+    if (!gamePath || busy) {
       onStatus("请先打开游戏安装目录。");
       return;
     }
@@ -162,7 +178,7 @@ function VoiceCraftView({ gamePath, running, onStatus }: VoiceCraftViewProps) {
 
   /// 批量导入：文件名里的数字按序号匹配（优先 1-based，其次 0-based）。
   const importBatch = async () => {
-    if (!gamePath) {
+    if (!gamePath || busy || slotsLoading) {
       onStatus("请先打开游戏安装目录。");
       return;
     }
@@ -170,7 +186,7 @@ function VoiceCraftView({ gamePath, running, onStatus }: VoiceCraftViewProps) {
       onStatus("请先选择基础语音包。");
       return;
     }
-    const picked = await open({ multiple: true, filters: [{ name: "Wwise 媒体", extensions: ["wem", "wav"] }] });
+    const picked = await open({ multiple: true, filters: [{ name: "Wwise 编码媒体", extensions: ["wem"] }] });
     if (!picked) return;
     const list = Array.isArray(picked) ? picked : [picked];
     const next = { ...edits };
@@ -207,7 +223,7 @@ function VoiceCraftView({ gamePath, running, onStatus }: VoiceCraftViewProps) {
   );
 
   const exportBank = async () => {
-    if (!gamePath) {
+    if (!gamePath || busy) {
       onStatus("请先打开游戏安装目录。");
       return;
     }
@@ -224,12 +240,8 @@ function VoiceCraftView({ gamePath, running, onStatus }: VoiceCraftViewProps) {
   };
 
   const install = async () => {
-    if (!gamePath) {
+    if (!gamePath || busy || slotsLoading) {
       onStatus("请先打开游戏安装目录。");
-      return;
-    }
-    if (running) {
-      onStatus("请先关闭《坦克世界闪击战》再安装语音包。");
       return;
     }
     if (editList.length === 0) {
@@ -264,7 +276,7 @@ function VoiceCraftView({ gamePath, running, onStatus }: VoiceCraftViewProps) {
         <div className="craft-actions">
           <label>
             基础语音（模板）
-            <select value={templateLang} onChange={(event) => changeTemplate(event.target.value)}>
+            <select value={templateLang} disabled={busy || slotsLoading} onChange={(event) => changeTemplate(event.target.value)}>
               {banks.map((bank) => (
                 <option key={bank.lang} value={bank.lang}>{bank.label}（{bank.lang}）</option>
               ))}
@@ -276,6 +288,7 @@ function VoiceCraftView({ gamePath, running, onStatus }: VoiceCraftViewProps) {
 
       {!gamePath && <p className="muted">请先打开游戏安装目录。</p>}
       {running && <p className="warning-banner">游戏正在运行，安装功能会被拦截，请先关闭游戏。</p>}
+      {slotsLoading && <p className="muted">正在读取基础语音包的槽位…</p>}
 
       {slots.length > 0 && (
         <section>
@@ -290,6 +303,7 @@ function VoiceCraftView({ gamePath, running, onStatus }: VoiceCraftViewProps) {
                   <input
                     className="craft-note"
                     placeholder="台词备注（如：击穿敌人）"
+                    disabled={busy}
                     value={notes[noteKey(slot.index)] ?? ""}
                     onChange={(event) => setNote(slot.index, event.target.value)}
                   />
@@ -303,9 +317,10 @@ function VoiceCraftView({ gamePath, running, onStatus }: VoiceCraftViewProps) {
                     )}
                   </span>
                   <span className="craft-ops">
-                    <button className="ghost" title="导出原始 .wem 试听，确认这条是哪句台词" onClick={() => void exportMedia(slot.index)}>导出参考</button>
+                    <button className="ghost" disabled={busy} title="导出原始 .wem 试听，确认这条是哪句台词" onClick={() => void exportMedia(slot.index)}>导出参考</button>
                     <select
                       value=""
+                      disabled={busy}
                       title="从其他语音包借用这一条"
                       onChange={(event) => {
                         borrow(slot.index, event.target.value);
@@ -319,8 +334,8 @@ function VoiceCraftView({ gamePath, running, onStatus }: VoiceCraftViewProps) {
                           <option key={bank.lang} value={bank.lang}>{bank.label}</option>
                         ))}
                     </select>
-                    <button className="ghost" onClick={() => void importWem(slot.index)}>导入 .wem</button>
-                    {edit && <button className="ghost" onClick={() => clearEdit(slot.index)}>清除</button>}
+                    <button className="ghost" disabled={busy} onClick={() => void importWem(slot.index)}>导入 .wem</button>
+                    {edit && <button className="ghost" disabled={busy} onClick={() => clearEdit(slot.index)}>清除</button>}
                   </span>
                 </div>
               );
@@ -329,12 +344,12 @@ function VoiceCraftView({ gamePath, running, onStatus }: VoiceCraftViewProps) {
         </section>
       )}
 
-      {gamePath && slots.length === 0 && <p className="muted">这个语言没有可编辑的语音 bank。</p>}
+      {gamePath && !slotsLoading && slots.length === 0 && <p className="muted">这个语言没有可编辑的语音 bank。</p>}
 
       <footer className="craft-footer">
-        <button className="primary" disabled={!gamePath || busy || modifiedCount === 0} onClick={() => void install()}>生成并安装</button>
-        <button className="ghost" disabled={!gamePath || busy} onClick={() => void exportBank()}>导出 .bnk 语音包…</button>
-        <button className="ghost" disabled={!gamePath || busy} onClick={() => void importBatch()}>批量导入 .wem…</button>
+        <button className="primary" disabled={!gamePath || busy || slotsLoading || modifiedCount === 0} onClick={() => void install()}>生成并安装</button>
+        <button className="ghost" disabled={!gamePath || busy || slotsLoading} onClick={() => void exportBank()}>导出 .bnk 语音包…</button>
+        <button className="ghost" disabled={!gamePath || busy || slotsLoading || slots.length === 0} onClick={() => void importBatch()}>批量导入 .wem…</button>
         <span className="muted">批量导入按文件名里的数字匹配序号；导出的完整 bank 可以分享给朋友用「导入 .bnk 语音包」安装。</span>
       </footer>
     </div>

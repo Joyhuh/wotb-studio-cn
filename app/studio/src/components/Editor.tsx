@@ -5,6 +5,7 @@ import CodeEditor from "./CodeEditor";
 type EditorProps = {
   tabs: OpenTab[];
   activePath: string | null;
+  busy: boolean;
   onActivate: (path: string) => void;
   onClose: (path: string) => void;
   onEdit: (path: string, value: string) => void;
@@ -36,7 +37,7 @@ export type ShaderFileInfo = { path: string; includes: string[]; missing_include
 
 const fileName = (path: string) => path.split("/").pop() ?? path;
 
-function Editor({ tabs, activePath, onActivate, onClose, onEdit, onStage, onApplyAll, onDiscardActive, onDiscardAll, hasUnsavedWork, diagnostics, materialSummary, shaderInfo, shaderCompletions, onFormat, onOpenInclude, symbolNavigation, onPreviewSymbol, onPinSymbol, onTogglePin, onClearSymbol, onPreviousOccurrence, onNextOccurrence, onNavigateOccurrence, onGoToDefinition, onRevealHandled }: EditorProps) {
+function Editor({ tabs, activePath, busy, onActivate, onClose, onEdit, onStage, onApplyAll, onDiscardActive, onDiscardAll, hasUnsavedWork, diagnostics, materialSummary, shaderInfo, shaderCompletions, onFormat, onOpenInclude, symbolNavigation, onPreviewSymbol, onPinSymbol, onTogglePin, onClearSymbol, onPreviousOccurrence, onNextOccurrence, onNavigateOccurrence, onGoToDefinition, onRevealHandled }: EditorProps) {
   const active = tabs.find((tab) => tab.path === activePath) ?? null;
 
   return (
@@ -44,11 +45,11 @@ function Editor({ tabs, activePath, onActivate, onClose, onEdit, onStage, onAppl
       <div className="tabbar" role="tablist" aria-label="打开的文件">
         {tabs.map((tab) => (
           <div key={tab.path} className={`tab${tab.path === activePath ? " active" : ""}`} role="tab" aria-selected={tab.path === activePath}>
-            <button className="tab-select" title={tab.path} onClick={() => onActivate(tab.path)}>
+            <button className="tab-select" title={tab.path} disabled={busy} onClick={() => onActivate(tab.path)}>
               <span className={`tab-dot ${tab.status}`} />
               <span>{fileName(tab.path)}</span>
             </button>
-            <button className="tab-close" aria-label={`Close ${fileName(tab.path)}`} onClick={() => onClose(tab.path)}>×</button>
+            <button className="tab-close" aria-label={`Close ${fileName(tab.path)}`} disabled={busy} onClick={() => onClose(tab.path)}>×</button>
           </div>
         ))}
       </div>
@@ -56,11 +57,11 @@ function Editor({ tabs, activePath, onActivate, onClose, onEdit, onStage, onAppl
       <div className="editor-toolbar">
         <div className="editor-title" title={active?.path}>{active?.path ?? "未选择文件"}</div>
         <div className="editor-actions">
-          <button className="ghost" onClick={onDiscardActive} disabled={!active || !["draft", "staged"].includes(active.status)}>还原</button>
-          <button className="ghost" onClick={onDiscardAll} disabled={!hasUnsavedWork}>全部放弃</button>
-          <button className="ghost" onClick={onFormat} disabled={!active || !/\.(ya?ml|json|material)$/i.test(active.path)}>格式化</button>
-          <button className="ghost" onClick={() => active && onStage(active.path)} disabled={!active || active.status !== "draft"}>暂存</button>
-          <button className="primary" onClick={onApplyAll} disabled={!tabs.some((tab) => tab.status === "draft" || tab.status === "staged")}>全部应用</button>
+          <button className="ghost" onClick={onDiscardActive} disabled={busy || !active || !["draft", "staged"].includes(active.status)}>还原</button>
+          <button className="ghost" onClick={onDiscardAll} disabled={busy || !hasUnsavedWork}>全部放弃</button>
+          <button className="ghost" onClick={onFormat} disabled={busy || !active || !/\.(ya?ml|json|material)$/i.test(active.path)}>格式化</button>
+          <button className="ghost" onClick={() => active && onStage(active.path)} disabled={busy || !active || active.status !== "draft"}>暂存</button>
+          <button className="primary" onClick={onApplyAll} disabled={busy || !hasUnsavedWork}>全部应用</button>
         </div>
       </div>
 
@@ -70,7 +71,7 @@ function Editor({ tabs, activePath, onActivate, onClose, onEdit, onStage, onAppl
         {active?.status === "binary" && <div className="editor-empty"><strong>二进制资源</strong><span>{active.binarySize?.toLocaleString()} 字节 · 暂不支持只读预览。</span></div>}
         {active?.status === "error" && <div className="editor-empty error"><strong>无法打开资源</strong><span>{active.error}</span></div>}
         {active && ["clean", "draft", "staged"].includes(active.status) && <div className={`editor-content${materialSummary || shaderInfo || diagnostics.length || symbolNavigation.symbol ? " with-inspector" : ""}`}>
-          <CodeEditor path={active.path} value={active.draft} onChange={(value) => onEdit(active.path, value)} onStage={() => onStage(active.path)} diagnostics={diagnostics} completions={shaderCompletions} onOpenInclude={onOpenInclude} navigationSymbol={symbolNavigation.symbol} navigationOccurrences={symbolNavigation.map?.occurrences} navigationCurrentIndex={symbolNavigation.currentIndex} onCursorSymbol={onPreviewSymbol} onNavigateOccurrence={onNavigateOccurrence} onGoToDefinition={onGoToDefinition} revealTarget={symbolNavigation.reveal} onRevealHandled={onRevealHandled} />
+          <CodeEditor path={active.path} value={active.draft} readOnly={busy} onChange={(value) => onEdit(active.path, value)} onStage={() => onStage(active.path)} diagnostics={diagnostics} completions={shaderCompletions} onOpenInclude={onOpenInclude} navigationSymbol={symbolNavigation.symbol} navigationOccurrences={symbolNavigation.map?.occurrences} navigationCurrentIndex={symbolNavigation.currentIndex} onCursorSymbol={onPreviewSymbol} onNavigateOccurrence={onNavigateOccurrence} onGoToDefinition={onGoToDefinition} revealTarget={symbolNavigation.reveal} onRevealHandled={onRevealHandled} />
           {(materialSummary || shaderInfo || diagnostics.length > 0 || symbolNavigation.symbol) && <aside className="resource-inspector">
             {symbolNavigation.symbol && <SymbolNavigation navigation={symbolNavigation} onTogglePin={onTogglePin} onClear={onClearSymbol} onPrevious={onPreviousOccurrence} onNext={onNextOccurrence} onNavigate={onNavigateOccurrence} />}
             {diagnostics.length > 0 && <section><h3>诊断</h3>{diagnostics.map((item, index) => <div className="diagnostic" key={`${item.line}-${index}`}>L{item.line}:{item.column} {item.message}</div>)}</section>}

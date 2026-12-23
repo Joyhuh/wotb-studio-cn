@@ -25,7 +25,10 @@ use anyhow::{anyhow, Context, Result};
 use std::{
     collections::HashMap,
     fs,
-    path::{Path, PathBuf},
+    fs::OpenOptions,
+    io::Write,
+    path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use walkdir::WalkDir;
 
@@ -95,6 +98,9 @@ impl DiskVfs {
         {
             let real_path = entry.path();
             let rel = real_path.strip_prefix(&self.root).unwrap();
+            if is_internal_artifact(rel) {
+                continue;
+            }
             let is_dvpl = has_dvpl_ext(real_path);
             let vpath = if is_dvpl {
                 strip_dvpl_ext(rel)
@@ -146,6 +152,9 @@ impl DiskVfs {
 
     /// Resolve the real on-disk path for a virtual path (checks both plain and `.dvpl`).
     fn real_path(&self, vpath: &Path) -> Option<PathBuf> {
+        if validate_vpath(vpath).is_err() {
+            return None;
+        }
         let plain = self.root.join(vpath);
         if plain.exists() {
             return Some(plain);
@@ -166,6 +175,7 @@ impl DiskVfs {
 
 impl Vfs for DiskVfs {
     fn read(&self, path: &Path) -> Result<Vec<u8>> {
+        validate_vpath(path)?;
         // Dirty cache takes priority.
         if let Some(data) = self.dirty.get(path) {
             return Ok(data.clone());
@@ -187,17 +197,15 @@ impl Vfs for DiskVfs {
     }
 
     fn write(&mut self, path: &Path, data: Vec<u8>) -> Result<()> {
+        validate_vpath(path)?;
         self.dirty.insert(path.to_path_buf(), data);
         Ok(())
     }
 
     fn flush(&mut self) -> Result<()> {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-
+        let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(self.dirty.len());
         for (vpath, data) in &self.dirty {
+            validate_vpath(vpath).with_context(|| format!("invalid virtual path {}", vpath.display()))?;
             let real_path = if self.backing_is_dvpl(vpath) {
                 // Re-use the existing .dvpl backing file.
                 with_dvpl_ext(&self.root.join(vpath))
@@ -206,34 +214,17 @@ impl Vfs for DiskVfs {
                 self.root.join(vpath)
             };
 
-            if let Some(parent) = real_path.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("create parent dirs for {}", real_path.display()))?;
-            }
-
             let on_disk = if has_dvpl_ext(&real_path) {
                 dvpl::pack(data)
                     .with_context(|| format!("pack {}", vpath.display()))?
             } else {
                 data.clone()
             };
-
-            // Keep a recoverable copy of whatever we are about to overwrite.
-            if real_path.is_file() {
-                let backup = backup_path(&real_path, stamp);
-                fs::copy(&real_path, &backup).with_context(|| {
-                    format!(
-                        "backup {} -> {}",
-                        real_path.display(),
-                        backup.display()
-                    )
-                })?;
-            }
-
-            write_atomic(&real_path, &on_disk)
-                .with_context(|| format!("write {}", real_path.display()))?;
+            files.push((real_path, on_disk));
         }
-
+        // Prepare every temp file and backup before the first rename. If a
+        // commit fails, already committed targets are restored from backups.
+        write_files_atomic(&files)?;
         self.dirty.clear();
         Ok(())
     }
@@ -245,17 +236,191 @@ impl Vfs for DiskVfs {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/// 原子覆盖：先写同目录 `.tmp` 并读回校验一致，再 `fs::rename`（Windows 同卷为原子替换）。
-/// 中途崩溃/断电只会残留 `.tmp`，不会把原文件写成半截。
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-    fs::write(&tmp, bytes)?;
-    let read_back = fs::read(&tmp);
-    if read_back.as_deref().ok() != Some(bytes) {
-        let _ = fs::remove_file(&tmp);
-        return Err(std::io::Error::other(format!("写入校验不一致: {}", path.display())));
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Virtual paths must be a non-empty chain of normal components. Absolute
+/// paths, drive prefixes, `.` and `..` are rejected before touching the disk.
+fn validate_vpath(path: &Path) -> Result<()> {
+    let mut components = 0usize;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => components += 1,
+            _ => return Err(anyhow!("invalid virtual path: {}", path.display())),
+        }
     }
-    fs::rename(&tmp, path)
+    if components == 0 {
+        return Err(anyhow!("virtual path is empty"));
+    }
+    Ok(())
+}
+
+/// Backup files and temporary artifacts live next to game files; they must not
+/// show up as editable resources in the VFS.
+fn is_internal_artifact(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else { return false; };
+    name.contains(".bak_") || name.ends_with(".tmp")
+}
+
+fn write_temp_verified(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let tmp = PathBuf::from(name);
+    let result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        if fs::read(&tmp)? != bytes {
+            return Err(std::io::Error::other(format!("写入校验不一致: {}", path.display())));
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => Ok(tmp),
+        Err(error) => {
+            let _ = fs::remove_file(&tmp);
+            Err(error)
+        }
+    }
+}
+
+/// Atomically replace `path`: unique sibling temp + sync_all + read-back, then
+/// rename. The temp is unique so two writers cannot corrupt each other's tmp.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = write_temp_verified(path, bytes)?;
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = fs::remove_file(&tmp);
+            Err(error)
+        }
+    }
+}
+
+/// A backup carries a millisecond timestamp plus a sequence suffix on clashes.
+/// The destination is created exclusively so concurrent backups never clobber
+/// one another.
+pub fn backup_file(path: &Path) -> std::io::Result<PathBuf> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    for sequence in 0u32..100_000 {
+        let mut candidate = path.as_os_str().to_os_string();
+        candidate.push(format!(".bak_{stamp}"));
+        if sequence > 0 {
+            candidate.push(format!("_{sequence}"));
+        }
+        let candidate = PathBuf::from(candidate);
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(file) => {
+                drop(file);
+                if let Err(error) = fs::copy(path, &candidate) {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(error);
+                }
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::other(format!("too many backups for {}", path.display())))
+}
+
+/// Write a set of files as one recoverable operation.
+///
+/// Every temp file and every backup is created before the first target is
+/// replaced. If a rename fails, already committed targets are restored from
+/// their backups (or removed when they did not exist before). The returned
+/// vector contains the backups that were created.
+pub fn write_files_atomic(files: &[(PathBuf, Vec<u8>)]) -> Result<Vec<PathBuf>> {
+    let mut seen = std::collections::HashSet::new();
+    for (path, _) in files {
+        if !seen.insert(path.clone()) {
+            return Err(anyhow!("duplicate write target: {}", path.display()));
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create parent dirs for {}", path.display()))?;
+        }
+    }
+
+    let cleanup = |temps: &[PathBuf]| {
+        for temp in temps {
+            let _ = fs::remove_file(temp);
+        }
+    };
+
+    let mut temps: Vec<PathBuf> = Vec::with_capacity(files.len());
+    for (path, bytes) in files {
+        match write_temp_verified(path, bytes) {
+            Ok(temp) => temps.push(temp),
+            Err(error) => {
+                cleanup(&temps);
+                return Err(error).with_context(|| format!("prepare write {}", path.display()));
+            }
+        }
+    }
+
+    let mut backups: Vec<Option<PathBuf>> = Vec::with_capacity(files.len());
+    for (path, _) in files {
+        if path.is_file() {
+            match backup_file(path) {
+                Ok(backup) => backups.push(Some(backup)),
+                Err(error) => {
+                    cleanup(&temps);
+                    return Err(error).with_context(|| format!("backup {}", path.display()));
+                }
+            }
+        } else {
+            backups.push(None);
+        }
+    }
+
+    let mut committed: Vec<usize> = Vec::new();
+    let mut failure: Option<anyhow::Error> = None;
+    for (index, (path, _)) in files.iter().enumerate() {
+        match fs::rename(&temps[index], path) {
+            Ok(()) => committed.push(index),
+            Err(error) => {
+                failure = Some(anyhow!("replace {}: {error}", path.display()));
+                break;
+            }
+        }
+    }
+
+    if let Some(error) = failure {
+        let mut rollback_errors = Vec::new();
+        for &index in committed.iter().rev() {
+            let target = &files[index].0;
+            let result = match &backups[index] {
+                Some(backup) => copy_atomic(backup, target),
+                None => match fs::remove_file(target) {
+                    Ok(()) => Ok(()),
+                    Err(remove_error) if remove_error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(remove_error) => Err(remove_error),
+                },
+            };
+            if let Err(rollback_error) = result {
+                rollback_errors.push(format!("{}: {rollback_error}", target.display()));
+            }
+        }
+        cleanup(&temps);
+        if !rollback_errors.is_empty() {
+            return Err(anyhow!(
+                "{error}; rollback failed for: {}",
+                rollback_errors.join("; ")
+            ));
+        }
+        return Err(error.context("batch write failed; committed files were rolled back"));
+    }
+
+    Ok(backups.into_iter().flatten().collect())
 }
 
 /// 原子复制（经由 write_atomic）。
@@ -266,21 +431,6 @@ pub fn copy_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 fn has_dvpl_ext(path: &Path) -> bool {
     path.extension().map(|e| e == "dvpl").unwrap_or(false)
-}
-
-/// Build a non-clobbering `<file>.bak_<unix-stamp>` path next to `path`.
-fn backup_path(path: &Path, stamp: u64) -> PathBuf {
-    let mut candidate = path.as_os_str().to_os_string();
-    candidate.push(format!(".bak_{}", stamp));
-    let mut candidate = PathBuf::from(candidate);
-    let mut attempt = 0u32;
-    while candidate.exists() {
-        attempt += 1;
-        let mut next = path.as_os_str().to_os_string();
-        next.push(format!(".bak_{}_{}", stamp, attempt));
-        candidate = PathBuf::from(next);
-    }
-    candidate
 }
 
 /// Strip the final `.dvpl` suffix from a path: `foo.yaml.dvpl` → `foo.yaml`.
@@ -401,5 +551,44 @@ mod tests {
         assert!(vfs.discard_path(Path::new("a.txt")));
         assert_eq!(vfs.dirty_paths(), [PathBuf::from("b.txt")]);
         assert!(!vfs.discard_path(Path::new("missing.txt")));
+    }
+
+    #[test]
+    fn rejects_traversal_and_absolute_paths() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("outside.txt"), b"secret").unwrap();
+        let mut vfs = DiskVfs::new(dir.path());
+        assert!(vfs.read(Path::new("../outside.txt")).is_err());
+        assert!(vfs.write(Path::new("../outside.txt"), b"changed".to_vec()).is_err());
+        assert!(vfs.write(dir.path().join("outside.txt").as_path(), b"changed".to_vec()).is_err());
+        assert!(vfs.read(Path::new("nested/../../outside.txt")).is_err());
+    }
+
+    #[test]
+    fn list_hides_backups_and_temporary_artifacts() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("a.txt.dvpl"), make_dvpl(b"a")).unwrap();
+        fs::write(dir.path().join("a.txt.dvpl.bak_1700000000000"), b"backup").unwrap();
+        fs::write(dir.path().join("b.txt.123.1.tmp"), b"temp").unwrap();
+        let paths: Vec<PathBuf> = DiskVfs::new(dir.path()).list().into_iter().map(|entry| entry.path).collect();
+        assert_eq!(paths, [PathBuf::from("a.txt")]);
+    }
+
+    #[test]
+    fn flush_rolls_back_committed_files_when_a_later_target_fails() {
+        let dir = TempDir::new().unwrap();
+        let a = dir.path().join("a.txt.dvpl");
+        let original = make_dvpl(b"original-a");
+        fs::write(&a, &original).unwrap();
+        // A directory at the second target makes the final rename fail.
+        fs::create_dir(dir.path().join("b.txt")).unwrap();
+        let mut vfs = DiskVfs::new(dir.path());
+        vfs.write(Path::new("a.txt"), b"new-a".to_vec()).unwrap();
+        vfs.write(Path::new("b.txt"), b"new-b".to_vec()).unwrap();
+        let error = vfs.flush().unwrap_err().to_string();
+        assert!(error.contains("batch write failed") || error.contains("replace"), "unexpected error: {error}");
+        assert!(vfs.is_dirty(), "failed flush must keep pending edits");
+        assert_eq!(fs::read(&a).unwrap(), original, "already committed target must be restored");
+        assert!(dir.path().join("b.txt").is_dir());
     }
 }

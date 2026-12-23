@@ -65,7 +65,7 @@ function VoiceView({ gamePath, running, onStatus }: VoiceViewProps) {
 
   const pruneBackups = async () => {
     if (!gamePath) return;
-    if (!window.confirm("清理旧语音备份？每个语言只保留最近 3 份，其余删除。")) return;
+    if (!window.confirm("清理旧语音备份？每个语言会保留最早的原版备份和最近 2 份备份，其余删除。")) return;
     try {
       const removed = await invoke<number>("voice_backups_prune", { root: gamePath, keep: 3 });
       onStatus(removed > 0 ? `已清理 ${removed} 个旧备份。` : "没有需要清理的旧备份。");
@@ -76,7 +76,7 @@ function VoiceView({ gamePath, running, onStatus }: VoiceViewProps) {
   };
 
   const switchVoice = async (sourceLang: string) => {
-    if (!gamePath || running) return;
+    if (!gamePath || busy) return;
     setBusy(true);
     try {
       onStatus(await invoke<string>("voice_switch", { root: gamePath, targetLang, sourceLang }));
@@ -93,10 +93,7 @@ function VoiceView({ gamePath, running, onStatus }: VoiceViewProps) {
       onStatus("请先打开游戏安装目录。");
       return;
     }
-    if (running) {
-      onStatus("请先关闭《坦克世界闪击战》再替换语音包。");
-      return;
-    }
+    if (busy) return;
     setBusy(true);
     try {
       onStatus(await invoke<string>("voice_import", { root: gamePath, targetLang, bnkPath: file }));
@@ -109,7 +106,7 @@ function VoiceView({ gamePath, running, onStatus }: VoiceViewProps) {
   };
 
   const importBank = async () => {
-    if (!gamePath || running) return;
+    if (!gamePath || busy) return;
     const file = await open({ multiple: false, filters: [{ name: "Wwise 语音包", extensions: ["bnk"] }] });
     if (!file || Array.isArray(file)) return;
     await importFromPath(file);
@@ -130,12 +127,26 @@ function VoiceView({ gamePath, running, onStatus }: VoiceViewProps) {
     return () => window.removeEventListener("dava:file-drop", onDrop);
   });
 
-  const restore = async (lang: string) => {
-    if (!gamePath || running) return;
-    if (!window.confirm(`恢复 ${lang} 语音的最新备份？`)) return;
+  const restoreOriginal = async (lang: string) => {
+    if (!gamePath || busy) return;
+    if (!window.confirm(`把 ${lang} 语音恢复为最早备份的原版？当前文件会先备份。`)) return;
     setBusy(true);
     try {
       onStatus(await invoke<string>("voice_restore", { root: gamePath, targetLang: lang }));
+      await refresh();
+    } catch (error) {
+      onStatus(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const restoreBackup = async (backup: VoiceBackupDto) => {
+    if (!gamePath || busy) return;
+    if (!window.confirm(`把 ${backup.label}（${backup.lang}）还原为备份 ${backup.file}？当前文件会先备份。`)) return;
+    setBusy(true);
+    try {
+      onStatus(await invoke<string>("voice_restore_backup", { root: gamePath, targetLang: backup.lang, file: backup.file }));
       await refresh();
     } catch (error) {
       onStatus(String(error));
@@ -164,7 +175,7 @@ function VoiceView({ gamePath, running, onStatus }: VoiceViewProps) {
               ))}
             </select>
           </label>
-          <button onClick={() => void importBank()} disabled={!gamePath || running || busy}>导入 .bnk 语音包</button>
+          <button onClick={() => void importBank()} disabled={!gamePath || busy}>导入 .bnk 语音包</button>
           <span className="muted">也可以把 .bnk 拖进窗口</span>
         </div>
       </header>
@@ -189,7 +200,7 @@ function VoiceView({ gamePath, running, onStatus }: VoiceViewProps) {
                 {bank.lang === targetLang && <span className="voice-tag">目标语言</span>}
                 <button
                   className="ghost"
-                  disabled={running || busy || bank.lang === targetLang}
+                  disabled={busy || bank.lang === targetLang}
                   onClick={() => void switchVoice(bank.lang)}
                 >用此语音替换{targetLabel}</button>
               </div>
@@ -212,7 +223,7 @@ function VoiceView({ gamePath, running, onStatus }: VoiceViewProps) {
                 <span className="muted">{formatBytes(bank.size)}</span>
                 {bank.lang === targetLang && <span className="voice-tag">目标语言</span>}
                 <span className="voice-tag modified">已替换</span>
-                <button className="ghost" disabled={running || busy} onClick={() => void restore(bank.lang)}>恢复原版</button>
+                <button className="ghost" disabled={busy} onClick={() => void restoreOriginal(bank.lang)}>恢复原版</button>
               </div>
             ))}
           </div>
@@ -227,10 +238,10 @@ function VoiceView({ gamePath, running, onStatus }: VoiceViewProps) {
           </div>
           <div className="voice-list">
             {backups.map((backup) => (
-              <div className="voice-row" key={backup.file}>
+              <div className="voice-row" key={`${backup.lang}:${backup.file}`}>
                 <span className="voice-name">{backup.label}（{backup.lang}）</span>
                 <span className="muted">{backup.file} · {formatBytes(backup.size)}</span>
-                <button className="ghost" disabled={running || busy} onClick={() => void restore(backup.lang)}>恢复</button>
+                <button className="ghost" disabled={busy} onClick={() => void restoreBackup(backup)}>恢复此备份</button>
               </div>
             ))}
           </div>

@@ -7,6 +7,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const FOOTER_LEN: usize = 20;
 
@@ -43,6 +44,9 @@ pub struct UnpackSummaryDto {
     pub ok: usize,
     pub failed: Vec<FailedDto>,
     pub bytes: u64,
+    pub cancelled: bool,
+    pub conflicts: Vec<String>,
+    pub total: usize,
 }
 
 /// Read the `compress_type` field from the 20-byte DVPL footer.
@@ -161,16 +165,22 @@ fn output_rel(rel: &str) -> String {
     }
 }
 
-fn unpack_one(src: &Path, dst: &Path) -> Result<u64, String> {
+fn unpack_one(src: &Path, dst: &Path, overwrite: bool) -> Result<u64, String> {
     let data = dvpl::open(src).map_err(|err| format!("{err}"))?;
+    if dst.exists() && !overwrite {
+        return Err("目标文件已存在（未启用覆盖）".into());
+    }
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).map_err(|err| format!("无法创建输出目录：{err}"))?;
     }
-    std::fs::write(dst, &data).map_err(|err| format!("无法写入 {}：{err}", dst.display()))?;
+    if overwrite && dst.is_file() {
+        resourcefs::backup_file(dst).map_err(|err| format!("无法备份 {}：{err}", dst.display()))?;
+    }
+    resourcefs::write_atomic(dst, &data).map_err(|err| format!("无法写入 {}：{err}", dst.display()))?;
     Ok(data.len() as u64)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn dvpl_scan(path: String) -> Result<ScanDto, String> {
     scan_path(Path::new(&path))
 }
@@ -187,6 +197,8 @@ pub struct ProgressPayload {
 fn unpack_scan(
     scan: &ScanDto,
     out_dir: &str,
+    overwrite: bool,
+    cancel: &AtomicBool,
     mut progress: impl FnMut(&str),
 ) -> Result<UnpackSummaryDto, String> {
     let out_root = PathBuf::from(out_dir);
@@ -197,13 +209,32 @@ fn unpack_scan(
         return Err(format!("输出位置不是文件夹：{}", out_root.display()));
     }
 
+    let jobs: Vec<(&DvplFileDto, PathBuf)> = scan.files.iter().map(|file| {
+        let rel_out = output_rel(&file.rel);
+        let dst = out_root.join(rel_out.replace('/', std::path::MAIN_SEPARATOR_STR));
+        (file, dst)
+    }).collect();
+    let conflicts: Vec<String> = jobs.iter()
+        .filter(|(_, dst)| dst.exists())
+        .map(|(file, _)| file.rel.clone())
+        .collect();
+    if !overwrite && !conflicts.is_empty() {
+        return Ok(UnpackSummaryDto {
+            out_dir: out_root.to_string_lossy().into_owned(),
+            ok: 0, failed: Vec::new(), bytes: 0, cancelled: false, conflicts, total: jobs.len(),
+        });
+    }
+
     let mut ok = 0usize;
     let mut failed = Vec::new();
     let mut bytes = 0u64;
-    for file in &scan.files {
-        let rel_out = output_rel(&file.rel);
-        let dst = out_root.join(rel_out.replace('/', std::path::MAIN_SEPARATOR_STR));
-        match unpack_one(Path::new(&file.path), &dst) {
+    let mut cancelled = false;
+    for (file, dst) in &jobs {
+        if cancel.load(Ordering::SeqCst) {
+            cancelled = true;
+            break;
+        }
+        match unpack_one(Path::new(&file.path), dst, overwrite) {
             Ok(size) => {
                 ok += 1;
                 bytes += size;
@@ -221,14 +252,19 @@ fn unpack_scan(
         ok,
         failed,
         bytes,
+        cancelled,
+        conflicts: Vec::new(),
+        total: jobs.len(),
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn dvpl_unpack_files(
     app: tauri::AppHandle,
     src: String,
     out_dir: String,
+    overwrite: Option<bool>,
+    state: tauri::State<'_, crate::AppState>,
 ) -> Result<UnpackSummaryDto, String> {
     use tauri::Emitter;
     let source = Path::new(&src);
@@ -237,6 +273,7 @@ pub fn dvpl_unpack_files(
         return Err("没有找到 .dvpl 文件。".to_string());
     }
     let total = scan.files.len();
+    state.unpack_cancel.store(false, Ordering::SeqCst);
     // 节流：最多发 ~100 次事件，避免大批量时刷爆 IPC。
     let step = (total / 100).max(1);
     let _ = app.emit(
@@ -244,7 +281,7 @@ pub fn dvpl_unpack_files(
         ProgressPayload { done: 0, total, rel: String::new() },
     );
     let mut done = 0usize;
-    unpack_scan(&scan, &out_dir, |rel| {
+    unpack_scan(&scan, &out_dir, overwrite.unwrap_or(false), &state.unpack_cancel, |rel| {
         done += 1;
         if done % step == 0 || done == total {
             let _ = app.emit(
@@ -253,6 +290,12 @@ pub fn dvpl_unpack_files(
             );
         }
     })
+}
+
+#[tauri::command(async)]
+pub fn dvpl_unpack_cancel(state: tauri::State<'_, crate::AppState>) -> Result<(), String> {
+    state.unpack_cancel.store(true, Ordering::SeqCst);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -281,7 +324,8 @@ mod tests {
         assert!(scan.files.iter().all(|f| f.ctype == 0 || f.ctype == 2));
 
         let out = root.join("out");
-        let summary = unpack_scan(&scan, out.to_string_lossy().as_ref(), |_| {}).expect("unpack");
+        let cancel = AtomicBool::new(false);
+        let summary = unpack_scan(&scan, out.to_string_lossy().as_ref(), false, &cancel, |_| {}).expect("unpack");
         assert_eq!(summary.ok, 2);
         assert!(summary.failed.is_empty());
         assert_eq!(std::fs::read(out.join("a.yaml")).unwrap(), b"key: value\n");
@@ -304,6 +348,49 @@ mod tests {
         let file = root.join("tiny.dvpl");
         std::fs::write(&file, b"x").unwrap();
         assert_eq!(footer_type(&file), u32::MAX);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refuses_to_overwrite_without_explicit_opt_in_and_keeps_backup() {
+        let root = temp_dir("conflict");
+        std::fs::write(root.join("a.yaml.dvpl"), dvpl::pack(b"new-content").unwrap()).unwrap();
+        let scan = scan_path(&root).expect("scan");
+        let out = root.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("a.yaml"), b"user-content").unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let summary = unpack_scan(&scan, out.to_string_lossy().as_ref(), false, &cancel, |_| {}).expect("plan");
+        assert_eq!(summary.ok, 0);
+        assert_eq!(summary.conflicts, ["a.yaml.dvpl"]);
+        assert_eq!(std::fs::read(out.join("a.yaml")).unwrap(), b"user-content");
+
+        let summary = unpack_scan(&scan, out.to_string_lossy().as_ref(), true, &cancel, |_| {}).expect("overwrite");
+        assert_eq!(summary.ok, 1);
+        assert_eq!(std::fs::read(out.join("a.yaml")).unwrap(), b"new-content");
+        let backups: Vec<PathBuf> = std::fs::read_dir(&out).unwrap().flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.file_name().map(|name| name.to_string_lossy().contains(".bak_")).unwrap_or(false))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), b"user-content");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancellation_stops_before_the_next_file() {
+        let root = temp_dir("cancel");
+        std::fs::write(root.join("a.yaml.dvpl"), dvpl::pack(b"a").unwrap()).unwrap();
+        std::fs::write(root.join("b.yaml.dvpl"), dvpl::pack(b"b").unwrap()).unwrap();
+        let scan = scan_path(&root).expect("scan");
+        let out = root.join("out");
+        let cancel = AtomicBool::new(true);
+        let summary = unpack_scan(&scan, out.to_string_lossy().as_ref(), false, &cancel, |_| {}).expect("unpack");
+        assert!(summary.cancelled);
+        assert_eq!(summary.ok, 0);
+        assert!(!out.join("a.yaml").exists());
+        assert!(!out.join("b.yaml").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

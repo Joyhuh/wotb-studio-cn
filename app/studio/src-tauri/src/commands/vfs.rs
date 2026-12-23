@@ -23,15 +23,24 @@ impl From<VfsEntry> for VfsEntryDto {
 }
 
 /// Open a game data directory, replacing any previously open VFS.
-#[tauri::command]
-pub fn vfs_open(root: String, state: State<AppState>) -> Result<(), String> {
-    let data_root = Path::new(&root).join("Data");
+#[tauri::command(async)]
+pub fn vfs_open(root: String, force: Option<bool>, state: State<AppState>) -> Result<(), String> {
+    let root_path = Path::new(&root);
+    if game::probe(root_path).is_none() {
+        return Err("所选目录不是有效的游戏安装目录（需要 Data 目录以及 wotblitz.exe / TanksBlitz.exe）。".into());
+    }
+    let canonical_root = std::fs::canonicalize(root_path)
+        .map_err(|e| format!("无法解析游戏目录 {}：{e}", root_path.display()))?;
+    let data_root = canonical_root.join("Data");
     if !data_root.is_dir() {
         return Err(format!("Game Data directory not found: {}", data_root.display()));
     }
-    let mut guard = state.vfs.lock().unwrap();
+    let mut guard = state.vfs.lock().map_err(|_| "应用 VFS 状态异常，请重启工具。".to_string())?;
+    if guard.as_ref().map(|vfs| vfs.is_dirty()).unwrap_or(false) && !force.unwrap_or(false) {
+        return Err("当前还有未应用的暂存修改，已取消切换游戏目录。".into());
+    }
     *guard = Some(DiskVfs::new(&data_root));
-    *state.game_root.lock().unwrap() = Some(Path::new(&root).to_path_buf());
+    *state.game_root.lock().map_err(|_| "应用状态异常，请重启工具。".to_string())? = Some(canonical_root);
     if state.runtime_root.lock().unwrap().is_none() {
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             *state.runtime_root.lock().unwrap() = Some(Path::new(&local).join("wotblitz").join("DAVAProject"));
@@ -41,7 +50,7 @@ pub fn vfs_open(root: String, state: State<AppState>) -> Result<(), String> {
 }
 
 /// List virtual entries in the open VFS.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vfs_list(state: State<AppState>) -> Result<Vec<VfsEntryDto>, String> {
     let guard = state.vfs.lock().unwrap();
     match guard.as_ref() {
@@ -51,7 +60,7 @@ pub fn vfs_list(state: State<AppState>) -> Result<Vec<VfsEntryDto>, String> {
 }
 
 /// Read a file from the open VFS (returns raw bytes).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vfs_read(vpath: String, state: State<AppState>) -> Result<tauri::ipc::Response, String> {
     let guard = state.vfs.lock().unwrap();
     match guard.as_ref() {
@@ -64,7 +73,7 @@ pub fn vfs_read(vpath: String, state: State<AppState>) -> Result<tauri::ipc::Res
 }
 
 /// Stage a write in the open VFS (does not touch disk).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vfs_write(vpath: String, data: Vec<u8>, state: State<AppState>) -> Result<(), String> {
     let mut guard = state.vfs.lock().unwrap();
     match guard.as_mut() {
@@ -74,11 +83,9 @@ pub fn vfs_write(vpath: String, data: Vec<u8>, state: State<AppState>) -> Result
 }
 
 /// Flush all staged writes to disk.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vfs_flush(state: State<AppState>) -> Result<(), String> {
-    if super::runtime::is_game_running() {
-        return Err("请先关闭《坦克世界闪击战》再应用资源。".into());
-    }
+    super::runtime::ensure_game_stopped()?;
     let mut guard = state.vfs.lock().unwrap();
     match guard.as_mut() {
         Some(vfs) => vfs.flush().map_err(|e| e.to_string()),
@@ -87,7 +94,7 @@ pub fn vfs_flush(state: State<AppState>) -> Result<(), String> {
 }
 
 /// Discard all staged writes.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vfs_discard(state: State<AppState>) -> Result<(), String> {
     let mut guard = state.vfs.lock().unwrap();
     match guard.as_mut() {
@@ -97,14 +104,14 @@ pub fn vfs_discard(state: State<AppState>) -> Result<(), String> {
 }
 
 /// Return true if there are unsaved staged writes.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vfs_is_dirty(state: State<AppState>) -> bool {
     let guard = state.vfs.lock().unwrap();
     guard.as_ref().map(|v| v.is_dirty()).unwrap_or(false)
 }
 
 /// List virtual paths with staged changes.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vfs_dirty_paths(state: State<AppState>) -> Vec<String> {
     let guard = state.vfs.lock().unwrap();
     guard
@@ -119,7 +126,7 @@ pub fn vfs_dirty_paths(state: State<AppState>) -> Vec<String> {
 }
 
 /// Discard one staged virtual path without affecting other staged files.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vfs_discard_path(vpath: String, state: State<AppState>) -> Result<bool, String> {
     let mut guard = state.vfs.lock().unwrap();
     match guard.as_mut() {

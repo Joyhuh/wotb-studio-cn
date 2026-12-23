@@ -68,11 +68,12 @@ fn find_chunks(data: &[u8]) -> Result<Vec<([u8; 4], usize, usize)>> {
         let tag: [u8; 4] = data[pos..pos + 4].try_into().expect("4 bytes");
         let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().expect("4 bytes")) as usize;
         let start = pos + 8;
-        if start + len > data.len() {
+        let end = start.checked_add(len).context("bank chunk length overflow")?;
+        if end > data.len() {
             bail!("bank 结构损坏：chunk {:?} 超出文件长度", tag);
         }
         out.push((tag, start, len));
-        pos = start + len;
+        pos = end;
     }
     Ok(out)
 }
@@ -86,6 +87,15 @@ fn parse_bank(data: &[u8]) -> Result<BankData> {
         bail!("bank 版本为 {version}，游戏需要 {WWISE_VERSION}");
     }
     let chunks = find_chunks(data)?;
+    let mut seen = std::collections::HashSet::new();
+    for (tag, _, _) in &chunks {
+        if !matches!(tag, b"BKHD" | b"DIDX" | b"DATA" | b"HIRC") {
+            bail!("bank 含有暂不支持的块 {}，为避免丢失数据已拒绝处理", String::from_utf8_lossy(tag));
+        }
+        if !seen.insert(*tag) {
+            bail!("bank 含有重复的块 {}", String::from_utf8_lossy(tag));
+        }
+    }
     let locate = |tag: &[u8; 4]| -> Option<(usize, usize)> {
         chunks
             .iter()
@@ -96,6 +106,9 @@ fn parse_bank(data: &[u8]) -> Result<BankData> {
     let (data_start, data_len) = locate(b"DATA").context("bank 缺少 DATA 块")?;
     let (hirc_start, hirc_len) = locate(b"HIRC").context("bank 缺少 HIRC 块")?;
     let (bkhd_start, bkhd_len) = locate(b"BKHD").context("bank 缺少 BKHD 块")?;
+    if bkhd_len < 4 {
+        bail!("BKHD 块长度不足，无法读取版本号");
+    }
 
     // 完整 chunk（8 字节头 + body）原样保留。
     let bkhd = data[bkhd_start - 8..bkhd_start + bkhd_len].to_vec();
@@ -109,12 +122,20 @@ fn parse_bank(data: &[u8]) -> Result<BankData> {
     let data_body = &data[data_start..data_start + data_len];
     let mut entries = Vec::new();
     let mut medias = Vec::new();
+    let mut media_ids = std::collections::HashSet::new();
     for offset in (0..didx.len()).step_by(12) {
         let id = u32::from_le_bytes(didx[offset..offset + 4].try_into().expect("4 bytes"));
         let moff = u32::from_le_bytes(didx[offset + 4..offset + 8].try_into().expect("4 bytes")) as usize;
         let msize = u32::from_le_bytes(didx[offset + 8..offset + 12].try_into().expect("4 bytes")) as usize;
-        if moff + msize > data_body.len() {
+        let media_end = moff.checked_add(msize).context("媒体数据偏移溢出")?;
+        if media_end > data_body.len() {
             bail!("媒体数据越界（条目 {}）", entries.len());
+        }
+        if msize == 0 {
+            bail!("媒体数据为空（条目 {}，media_id {id}）", entries.len());
+        }
+        if !media_ids.insert(id) {
+            bail!("DIDX 含有重复的 media_id {id}");
         }
         entries.push(MediaEntry { id });
         medias.push(data_body[moff..moff + msize].to_vec());
@@ -123,6 +144,11 @@ fn parse_bank(data: &[u8]) -> Result<BankData> {
         bail!("bank 中没有媒体条目");
     }
     Ok(BankData { bkhd, hirc, entries, medias })
+}
+
+/// Strict entry point used by `voice_switch` and `voice_import` as well.
+pub(crate) fn validate_bank(data: &[u8]) -> Result<()> {
+    parse_bank(data).map(|_| ())
 }
 
 fn build_bank(bank: &BankData, medias: &[Vec<u8>]) -> Result<Vec<u8>> {
@@ -135,28 +161,37 @@ fn build_bank(bank: &BankData, medias: &[Vec<u8>]) -> Result<Vec<u8>> {
         if media.is_empty() {
             bail!("槽位 {} 的媒体为空", entry.id);
         }
-        let offset = body.len() as u32;
+        let offset = u32::try_from(body.len()).context("DATA 块超过 u32 偏移上限")?;
+        let media_len = u32::try_from(media.len()).context("媒体超过 u32 长度上限")?;
         body.extend_from_slice(media);
         while body.len() % MEDIA_ALIGN != 0 {
             body.push(0);
         }
         didx.extend_from_slice(&entry.id.to_le_bytes());
         didx.extend_from_slice(&offset.to_le_bytes());
-        didx.extend_from_slice(&(media.len() as u32).to_le_bytes());
+        didx.extend_from_slice(&media_len.to_le_bytes());
     }
-    let mut out = Vec::with_capacity(bank.bkhd.len() + 8 + didx.len() + 8 + body.len() + bank.hirc.len());
+    let didx_len = u32::try_from(didx.len()).context("DIDX 块超过 u32 长度上限")?;
+    let body_len = u32::try_from(body.len()).context("DATA 块超过 u32 长度上限")?;
+    let capacity = bank
+        .bkhd
+        .len()
+        .checked_add(8 + didx.len() + 8 + body.len() + bank.hirc.len())
+        .context("bank 总长度溢出")?;
+    let mut out = Vec::with_capacity(capacity);
     out.extend_from_slice(&bank.bkhd);
     out.extend_from_slice(b"DIDX");
-    out.extend_from_slice(&(didx.len() as u32).to_le_bytes());
+    out.extend_from_slice(&didx_len.to_le_bytes());
     out.extend_from_slice(&didx);
     out.extend_from_slice(b"DATA");
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body_len.to_le_bytes());
     out.extend_from_slice(&body);
     out.extend_from_slice(&bank.hirc);
     Ok(out)
 }
 
 fn read_bank(root: &Path, lang: &str) -> Result<BankData> {
+    super::voice::validate_lang(lang).map_err(|e| anyhow::anyhow!(e))?;
     let path = bank_path(root, lang);
     let raw = fs::read(&path).with_context(|| format!("无法读取语音包 {}", path.display()))?;
     let data = dvpl::unpack(&raw).with_context(|| format!("无法解包 {}", path.display()))?;
@@ -196,7 +231,7 @@ fn wav_duration_ms(media: &[u8]) -> u64 {
     0
 }
 
-#[command]
+#[command(async)]
 pub fn voice_craft_slots(root: String, lang: String) -> Result<Vec<CraftSlotDto>, String> {
     let bank = read_bank(Path::new(&root), &lang).map_err(|e| format!("{e:#}"))?;
     Ok(bank
@@ -213,15 +248,56 @@ pub fn voice_craft_slots(root: String, lang: String) -> Result<Vec<CraftSlotDto>
         .collect())
 }
 
-fn validate_wem(bytes: &[u8]) -> Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WemFormat {
+    format_tag: u16,
+    channels: u16,
+    sample_rate: u32,
+}
+
+/// Parse the RIFF container and return the format fields that must match the
+/// slot being replaced. A plain PCM WAV is a valid RIFF/WAVE file, so the magic
+/// bytes alone are not enough to tell whether Wwise can decode it.
+fn inspect_wem(bytes: &[u8]) -> Result<WemFormat> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         bail!("不是有效的 .wem/.wav 媒体（需要 RIFF/WAVE 容器）");
     }
-    Ok(())
+    let mut pos = 12usize;
+    let mut format: Option<WemFormat> = None;
+    let mut data_size: Option<usize> = None;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().expect("4 bytes")) as usize;
+        let body = pos + 8;
+        let end = body.checked_add(size).context("RIFF 子块长度溢出")?;
+        if end > bytes.len() {
+            bail!("RIFF 子块超出文件长度");
+        }
+        if id == b"fmt " {
+            if size < 16 {
+                bail!("WEM 的 fmt 块长度不足");
+            }
+            let tag = u16::from_le_bytes(bytes[body..body + 2].try_into().expect("2 bytes"));
+            let channels = u16::from_le_bytes(bytes[body + 2..body + 4].try_into().expect("2 bytes"));
+            let sample_rate = u32::from_le_bytes(bytes[body + 4..body + 8].try_into().expect("4 bytes"));
+            if channels == 0 || sample_rate == 0 {
+                bail!("WEM 的 fmt 块字段无效（声道数或采样率为 0）");
+            }
+            format = Some(WemFormat { format_tag: tag, channels, sample_rate });
+        } else if id == b"data" {
+            data_size = Some(size);
+        }
+        pos = end + (size & 1);
+    }
+    let format = format.context("WEM 缺少 fmt 块")?;
+    if data_size.unwrap_or(0) == 0 {
+        bail!("WEM 缺少 data 块或音频数据为空");
+    }
+    Ok(format)
 }
 
 /// 导出单条媒体原样为 `.wem`，供试听/对照（用于确认某条台词对应的序号）。
-#[command]
+#[command(async)]
 pub fn voice_craft_export_media(
     root: String,
     lang: String,
@@ -233,7 +309,7 @@ pub fn voice_craft_export_media(
         .medias
         .get(index)
         .ok_or_else(|| format!("槽位序号 {index} 超出范围（共 {} 条）", bank.medias.len()))?;
-    fs::write(&out_path, media).map_err(|e| format!("写入 {out_path} 失败：{e}"))?;
+    resourcefs::write_atomic(Path::new(&out_path), media).map_err(|e| format!("写入 {out_path} 失败：{e}"))?;
     Ok(media.len() as u64)
 }
 
@@ -252,20 +328,30 @@ fn apply_edits(
             "lang" => {
                 let other = read_bank(root, &edit.source)
                     .with_context(|| format!("无法读取{}语音包", lang_label(&edit.source)))?;
-                if other.medias.len() != template.medias.len() {
-                    bail!(
-                        "{}语音包有 {} 条媒体，与模板的 {} 条不一致，无法按序号借用",
-                        lang_label(&edit.source),
-                        other.medias.len(),
-                        template.medias.len()
-                    );
-                }
-                other.medias[edit.index].clone()
+                let wanted_id = template.entries[edit.index].id;
+                let other_index = other.entries.iter().position(|entry| entry.id == wanted_id)
+                    .ok_or_else(|| anyhow::anyhow!(
+                        "{}语音包缺少 media_id {wanted_id}，无法按 ID 借用（不再按序号猜测）",
+                        lang_label(&edit.source)
+                    ))?;
+                other.medias[other_index].clone()
             }
             "wem" => {
                 let path = Path::new(&edit.source);
                 let bytes = fs::read(path).with_context(|| format!("无法读取 {}", path.display()))?;
-                validate_wem(&bytes)?;
+                let imported = inspect_wem(&bytes)?;
+                let expected = inspect_wem(&template.medias[edit.index])
+                    .with_context(|| format!("模板槽位 {} 的媒体不是可识别的 RIFF/WAVE", edit.index))?;
+                if imported.format_tag != expected.format_tag
+                    || imported.channels != expected.channels
+                    || imported.sample_rate != expected.sample_rate
+                {
+                    bail!(
+                        "导入媒体的编码与模板槽位不一致（格式 {:#06x} / {} 声道 / {} Hz；模板为 {:#06x} / {} 声道 / {} Hz）。普通 WAV 请先用 Wwise 转换为 .wem。",
+                        imported.format_tag, imported.channels, imported.sample_rate,
+                        expected.format_tag, expected.channels, expected.sample_rate
+                    );
+                }
                 bytes
             }
             other => bail!("未知的替换来源：{other}"),
@@ -281,7 +367,7 @@ fn build_with_edits(root: &Path, lang: &str, edits: &[CraftEditDto]) -> Result<V
     build_bank(&template, &medias)
 }
 
-#[command]
+#[command(async)]
 pub fn voice_craft_build(
     root: String,
     lang: String,
@@ -295,7 +381,7 @@ pub fn voice_craft_build(
             fs::create_dir_all(parent).map_err(|e| format!("无法创建目录：{e}"))?;
         }
     }
-    fs::write(path, &bank).map_err(|e| format!("无法写入 {}：{e}", path.display()))?;
+    resourcefs::write_atomic(path, &bank).map_err(|e| format!("无法写入 {}：{e}", path.display()))?;
     Ok(format!(
         "已导出 {} 条语音的 bank（{} 字节）到 {}",
         edits.len(),
@@ -328,11 +414,9 @@ fn install_at(root: &Path, lang: &str, edits: &[CraftEditDto]) -> Result<String>
     })
 }
 
-#[command]
+#[command(async)]
 pub fn voice_craft_install(root: String, lang: String, edits: Vec<CraftEditDto>) -> Result<String, String> {
-    if crate::commands::runtime::is_game_running() {
-        return Err("请先关闭《坦克世界闪击战》再安装语音包。".into());
-    }
+    crate::commands::runtime::ensure_game_stopped()?;
     install_at(Path::new(&root), &lang, &edits).map_err(|e| format!("{e:#}"))
 }
 
@@ -465,6 +549,27 @@ mod tests {
         assert_eq!(data, synth_bank(&[wav_media(100, 1)]));
         let backups = crate::commands::voice::voice_backups(root.clone()).unwrap();
         assert_eq!(backups.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_pcm_wav_is_rejected_for_a_vorbis_template_slot() {
+        let dir = std::env::temp_dir().join(format!("dava-craft-pcm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Data/WwiseSound/cn")).unwrap();
+        fs::write(dir.join("Data/WwiseSound/cn").join(BANK_FILE), dvpl::pack(&synth_bank(&[wav_media(100, 1)])).unwrap()).unwrap();
+        let candidate = dir.join("plain.wav");
+        let mut pcm = wav_media(100, 1);
+        pcm[20..22].copy_from_slice(&1u16.to_le_bytes());
+        fs::write(&candidate, pcm).unwrap();
+        let err = build_with_edits(
+            &dir,
+            "cn",
+            &[CraftEditDto { index: 0, kind: "wem".into(), source: candidate.to_string_lossy().to_string() }],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("不一致"), "unexpected error: {err}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

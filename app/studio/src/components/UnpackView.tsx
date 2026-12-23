@@ -6,7 +6,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 type DvplFile = { path: string; rel: string; size: number; ctype: number };
 type Scan = { kind: string; root: string; files: DvplFile[]; total_size: number; types: Record<string, number> };
 type Failed = { rel: string; error: string };
-type Summary = { out_dir: string; ok: number; failed: Failed[]; bytes: number };
+type Summary = { out_dir: string; ok: number; failed: Failed[]; bytes: number; cancelled: boolean; conflicts: string[]; total: number };
 type Progress = { done: number; total: number; rel: string };
 
 export type UnpackViewProps = {
@@ -37,6 +37,7 @@ function UnpackView({ gamePath, onStatus }: UnpackViewProps) {
   const [progress, setProgress] = useState<Progress | null>(null);
 
   const scanAt = useCallback(async (path: string) => {
+    if (busy) return;
     setBusy(true);
     setSummary(null);
     try {
@@ -48,7 +49,7 @@ function UnpackView({ gamePath, onStatus }: UnpackViewProps) {
     } finally {
       setBusy(false);
     }
-  }, [onStatus]);
+  }, [busy, onStatus]);
 
   const pickFile = useCallback(async () => {
     const picked = await open({ directory: false, multiple: false, filters: [{ name: "DVPL", extensions: ["dvpl"] }] });
@@ -59,13 +60,14 @@ function UnpackView({ gamePath, onStatus }: UnpackViewProps) {
   // 把 .dvpl 文件或文件夹直接拖进窗口即可设为拆解来源。
   useEffect(() => {
     const onDrop = (event: Event) => {
+      if (busy) return;
       const paths = (event as CustomEvent<string[]>).detail ?? [];
       if (paths.length === 0) return;
       void scanAt(paths[0]);
     };
     window.addEventListener("dava:file-drop", onDrop);
     return () => window.removeEventListener("dava:file-drop", onDrop);
-  }, [scanAt]);
+  }, [busy, scanAt]);
 
   const pickFolder = useCallback(async () => {
     const picked = await open({ directory: true, multiple: false });
@@ -79,23 +81,43 @@ function UnpackView({ gamePath, onStatus }: UnpackViewProps) {
   }, []);
 
   const start = useCallback(async () => {
-    if (!scan || !outDir) return;
+    if (busy || !scan || !outDir) return;
     setBusy(true);
     setSummary(null);
     setProgress(null);
-    const unlisten = await listen<Progress>("unpack-progress", (event) => setProgress(event.payload));
+    let unlisten: (() => void) | null = null;
     try {
-      const result = await invoke<Summary>("dvpl_unpack_files", { src: scan.root, outDir });
+      unlisten = await listen<Progress>("unpack-progress", (event) => setProgress(event.payload));
+      const run = (overwrite: boolean) => invoke<Summary>("dvpl_unpack_files", { src: scan.root, outDir, overwrite });
+      let result = await run(false);
+      if (result.conflicts.length > 0) {
+        const sample = result.conflicts.slice(0, 5).join("\n");
+        const more = result.conflicts.length > 5 ? `\n…以及另外 ${result.conflicts.length - 5} 个文件` : "";
+        if (!confirm(`输出目录已有 ${result.conflicts.length} 个同名文件：\n${sample}${more}\n\n覆盖前会先备份这些文件，确定继续吗？`)) {
+          onStatus("已取消：没有覆盖任何已有文件。");
+          return;
+        }
+        result = await run(true);
+      }
       setSummary(result);
-      onStatus(`拆解完成：成功 ${result.ok} 个${result.failed.length ? `，失败 ${result.failed.length} 个` : ""}。`);
+      onStatus(result.cancelled ? `拆解已取消：已成功 ${result.ok} 个文件。` : `拆解完成：成功 ${result.ok} 个${result.failed.length ? `，失败 ${result.failed.length} 个` : ""}。`);
     } catch (error) {
       onStatus(`拆解失败：${error}`);
     } finally {
-      unlisten();
+      unlisten?.();
       setProgress(null);
       setBusy(false);
     }
-  }, [onStatus, outDir, scan]);
+  }, [busy, onStatus, outDir, scan]);
+
+  const cancel = useCallback(async () => {
+    try {
+      await invoke("dvpl_unpack_cancel");
+      onStatus("正在取消拆解，当前文件写完后停止…");
+    } catch (error) {
+      onStatus(`取消失败：${error}`);
+    }
+  }, [onStatus]);
 
   return (
     <div className="tool-host">
@@ -154,6 +176,7 @@ function UnpackView({ gamePath, onStatus }: UnpackViewProps) {
             <button className="primary" onClick={() => void start()} disabled={busy || !scan || !outDir}>
               {busy ? (progress ? `拆解中 ${progress.done}/${progress.total}…` : "处理中…") : "开始拆解"}
             </button>
+            {busy && <button className="ghost" onClick={() => void cancel()}>取消</button>}
             <span className="muted">只解出文件，不会修改游戏里的任何内容。</span>
           </div>
           {busy && progress && (
@@ -161,7 +184,7 @@ function UnpackView({ gamePath, onStatus }: UnpackViewProps) {
           )}
           {summary && (
             <div className="unpack-result">
-              <p>成功 <b>{summary.ok}</b> 个，共 {formatBytes(summary.bytes)}；失败 <b>{summary.failed.length}</b> 个。</p>
+              <p>{summary.cancelled ? "已取消。" : "拆解完成。"}成功 <b>{summary.ok}</b> 个，共 {formatBytes(summary.bytes)}；失败 <b>{summary.failed.length}</b> 个。</p>
               {summary.failed.length > 0 && (
                 <ul className="unpack-list">
                   {summary.failed.map((item) => (

@@ -14,6 +14,9 @@ use crc32fast::Hasher;
 use lz4::block::{compress as lz4_compress, decompress as lz4_decompress};
 
 const FOOTER_LEN: usize = 20;
+/// Upper bound for a single unpacked resource. DVPL's footer is a u32, but a
+/// hostile or corrupt file must not be able to make the tool allocate 4 GiB.
+pub const MAX_UNCOMPRESSED_SIZE: usize = 512 * 1024 * 1024;
 
 fn crc32_ieee(data: &[u8]) -> u32 {
     let mut h = Hasher::new();
@@ -23,10 +26,17 @@ fn crc32_ieee(data: &[u8]) -> u32 {
 
 /// Compress `input` into DVPL wire format.
 pub fn pack(input: &[u8]) -> Result<Vec<u8>> {
-    let input_size = input.len() as u32;
+    if input.len() > MAX_UNCOMPRESSED_SIZE {
+        return Err(anyhow!(
+            "input too large for dvpl: {} bytes exceeds the {} byte limit",
+            input.len(),
+            MAX_UNCOMPRESSED_SIZE
+        ));
+    }
+    let input_size = u32::try_from(input.len()).context("input size does not fit in u32")?;
     let compressed = lz4_compress(input, None, false)
         .context("lz4 compression failed")?;
-    let compressed_size = compressed.len() as u32;
+    let compressed_size = u32::try_from(compressed.len()).context("compressed size does not fit in u32")?;
 
     let mut out = Vec::new();
 
@@ -71,11 +81,19 @@ pub fn unpack(input: &[u8]) -> Result<Vec<u8>> {
         return Err(anyhow!("invalid dvpl magic"));
     }
 
+    if original_size > MAX_UNCOMPRESSED_SIZE {
+        return Err(anyhow!(
+            "declared original_size {} exceeds the {} byte limit",
+            original_size,
+            MAX_UNCOMPRESSED_SIZE
+        ));
+    }
+
     match compress_type {
         // Type 0 — stored verbatim. Stock files still carry a valid CRC over
         // the stored bytes, so corruption is caught the same way as type 2.
         0 => {
-            if compressed_size != data_buf.len() {
+            if compressed_size != data_buf.len() || original_size != data_buf.len() {
                 return Err(anyhow!("compressed_size in footer does not match data length"));
             }
             if crc_expected != crc32_ieee(data_buf) {
@@ -85,13 +103,17 @@ pub fn unpack(input: &[u8]) -> Result<Vec<u8>> {
         }
         // Type 2 — one LZ4 block covering the whole payload.
         2 => {
+            if original_size > i32::MAX as usize {
+                return Err(anyhow!("original_size is too large for a single LZ4 block"));
+            }
             if compressed_size != data_buf.len() {
                 return Err(anyhow!("compressed_size in footer does not match data length"));
             }
             if crc_expected != crc32_ieee(data_buf) {
                 return Err(anyhow!("crc32 mismatch"));
             }
-            let out = lz4_decompress(data_buf, Some(original_size as i32))
+            let expected = i32::try_from(original_size).context("original_size does not fit in i32")?;
+            let out = lz4_decompress(data_buf, Some(expected))
                 .map_err(|e| anyhow!("lz4 decompress failed: {e}"))?;
             if out.len() != original_size {
                 return Err(anyhow!("decompressed size mismatch: got {} expected {}", out.len(), original_size));
@@ -102,7 +124,7 @@ pub fn unpack(input: &[u8]) -> Result<Vec<u8>> {
         // compressed_size = 0 and crc32 = 0, so those fields are not checked;
         // each chunk is an independent LZ4 block listed in a 24-byte table.
         4 => {
-            let out = unpack_type4(data_buf)?;
+            let out = unpack_type4(data_buf, original_size)?;
             if out.len() != original_size {
                 return Err(anyhow!("decompressed size mismatch: got {} expected {}", out.len(), original_size));
             }
@@ -117,7 +139,7 @@ pub fn unpack(input: &[u8]) -> Result<Vec<u8>> {
 /// Layout: `[u32 chunk_count][chunk_count × 24B entry][chunk data...]`.
 /// Each entry is `offset | 0 | 0 | compressed_size | 0 | original_size`
 /// (all u32 LE, offsets relative to the start of the payload).
-fn unpack_type4(payload: &[u8]) -> Result<Vec<u8>> {
+fn unpack_type4(payload: &[u8], declared_size: usize) -> Result<Vec<u8>> {
     if payload.len() < 4 {
         return Err(anyhow!("type-4 payload too small"));
     }
@@ -129,7 +151,15 @@ fn unpack_type4(payload: &[u8]) -> Result<Vec<u8>> {
         return Err(anyhow!("type-4 chunk table exceeds payload"));
     }
 
-    let mut out = Vec::new();
+    struct Chunk {
+        offset: usize,
+        compressed_size: usize,
+        original_size: usize,
+    }
+
+    let mut chunks = Vec::with_capacity(count);
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(count);
+    let mut total_output = 0usize;
     for index in 0..count {
         let base = 4 + index * 24;
         let entry = &payload[base..base + 24];
@@ -139,20 +169,57 @@ fn unpack_type4(payload: &[u8]) -> Result<Vec<u8>> {
         let end = offset
             .checked_add(compressed_size)
             .ok_or_else(|| anyhow!("type-4 chunk {index} offset overflow"))?;
+        if offset < table_end {
+            return Err(anyhow!("type-4 chunk {index} overlaps the chunk table"));
+        }
         if end > payload.len() {
             return Err(anyhow!("type-4 chunk {index} exceeds payload"));
         }
-        let block = &payload[offset..end];
-        if compressed_size == original_size {
-            out.extend_from_slice(block);
-        } else {
-            let decoded = lz4_decompress(block, Some(original_size as i32))
-                .map_err(|e| anyhow!("type-4 chunk {index} lz4 decompress failed: {e}"))?;
-            if decoded.len() != original_size {
-                return Err(anyhow!("type-4 chunk {index} size mismatch"));
-            }
-            out.extend_from_slice(&decoded);
+        if original_size > i32::MAX as usize {
+            return Err(anyhow!("type-4 chunk {index} original_size is too large"));
         }
+        // Validate the complete table before decompressing anything so a
+        // corrupt footer cannot make us allocate more than the declared size.
+        total_output = total_output
+            .checked_add(original_size)
+            .ok_or_else(|| anyhow!("type-4 total output size overflow"))?;
+        if total_output > declared_size || total_output > MAX_UNCOMPRESSED_SIZE {
+            return Err(anyhow!("type-4 chunk sizes exceed the declared original_size"));
+        }
+        ranges.push((offset, end));
+        chunks.push(Chunk { offset, compressed_size, original_size });
+    }
+    if total_output != declared_size {
+        return Err(anyhow!(
+            "type-4 chunk sizes sum to {total_output}, expected {declared_size}"
+        ));
+    }
+    ranges.sort_unstable();
+    for pair in ranges.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(anyhow!("type-4 chunk data ranges overlap"));
+        }
+    }
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(declared_size)
+        .map_err(|e| anyhow!("failed to allocate {declared_size} bytes for type-4 output: {e}"))?;
+    for (index, chunk) in chunks.iter().enumerate() {
+        let block = &payload[chunk.offset..chunk.offset + chunk.compressed_size];
+        if chunk.compressed_size == chunk.original_size {
+            out.extend_from_slice(block);
+            continue;
+        }
+        if chunk.compressed_size == 0 {
+            return Err(anyhow!("type-4 chunk {index} is empty but declares output"));
+        }
+        let expected = i32::try_from(chunk.original_size).context("chunk size does not fit in i32")?;
+        let decoded = lz4_decompress(block, Some(expected))
+            .map_err(|e| anyhow!("type-4 chunk {index} lz4 decompress failed: {e}"))?;
+        if decoded.len() != chunk.original_size {
+            return Err(anyhow!("type-4 chunk {index} size mismatch"));
+        }
+        out.extend_from_slice(&decoded);
     }
     Ok(out)
 }
@@ -254,5 +321,58 @@ mod tests {
         assert_eq!(out.len(), total);
         assert_eq!(&out[..a.len()], &a[..]);
         assert_eq!(&out[a.len()..], &b[..]);
+    }
+
+    fn type4_file(payload: &[u8], declared_size: u32) -> Vec<u8> {
+        let mut file = payload.to_vec();
+        file.extend_from_slice(&declared_size.to_le_bytes());
+        file.extend_from_slice(&0u32.to_le_bytes());
+        file.extend_from_slice(&0u32.to_le_bytes());
+        file.extend_from_slice(&4u32.to_le_bytes());
+        file.extend_from_slice(b"DVPL");
+        file
+    }
+
+    #[test]
+    fn type0_rejects_mismatched_original_size() {
+        let mut packed = pack(b"hello").unwrap();
+        let len = packed.len();
+        packed[len - 20..len - 16].copy_from_slice(&999u32.to_le_bytes());
+        assert!(unpack(&packed).is_err());
+    }
+
+    #[test]
+    fn rejects_oversized_declared_output_before_decoding() {
+        let mut packed = pack(b"hello").unwrap();
+        let len = packed.len();
+        let oversized = (MAX_UNCOMPRESSED_SIZE as u32).saturating_add(1);
+        packed[len - 20..len - 16].copy_from_slice(&oversized.to_le_bytes());
+        let error = unpack(&packed).unwrap_err().to_string();
+        assert!(error.contains("limit"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn type4_rejects_size_mismatch_and_overlap_before_decompressing() {
+        let a = b"AAAA".repeat(4000);
+        let compressed = lz4_compress(&a, None, false).unwrap();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&2u32.to_le_bytes());
+        payload.extend_from_slice(&[0u8; 48]);
+        let first = payload.len();
+        payload.extend_from_slice(&compressed);
+        let second = payload.len();
+        payload.extend_from_slice(&compressed);
+        for (i, offset) in [first, second].into_iter().enumerate() {
+            let base = 4 + i * 24;
+            payload[base..base + 4].copy_from_slice(&(offset as u32).to_le_bytes());
+            payload[base + 12..base + 16].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+            payload[base + 20..base + 24].copy_from_slice(&(a.len() as u32).to_le_bytes());
+        }
+        // The footer claims fewer bytes than the chunks actually produce.
+        assert!(unpack(&type4_file(&payload, a.len() as u32)).is_err());
+        // Two entries may not reference the same chunk bytes.
+        let base = 4 + 24;
+        payload[base..base + 4].copy_from_slice(&(first as u32).to_le_bytes());
+        assert!(unpack(&type4_file(&payload, (a.len() * 2) as u32)).is_err());
     }
 }

@@ -29,13 +29,16 @@ struct Cli {
 
     #[arg(long, default_value_t = false, help = "Delete plaintext files after encrypt-back")]
     delete_plain_after_encrypt_back: bool,
+
+    #[arg(long, default_value_t = false, help = "Allow overwriting existing .dvpl files during encrypt-back")]
+    overwrite: bool,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
     pipeline::copy_tree_recursive(&cli.input, &cli.original_dir)?;
-    pipeline::decrypt_tree_recursive(
+    let decrypted = pipeline::decrypt_tree_recursive(
         &cli.original_dir,
         &cli.decrypted_dir,
         pipeline::DecryptOptions {
@@ -46,8 +49,10 @@ fn main() -> Result<()> {
     if cli.encrypt_back {
         pipeline::encrypt_back_tree_recursive(
             &cli.decrypted_dir,
+            &decrypted,
             pipeline::EncryptBackOptions {
                 delete_plain_after_encrypt_back: cli.delete_plain_after_encrypt_back,
+                overwrite: cli.overwrite,
             },
         )?;
     }

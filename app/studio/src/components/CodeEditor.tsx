@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { EditorState, StateEffect, StateField } from "@codemirror/state";
+import { Compartment, EditorState, StateEffect, StateField } from "@codemirror/state";
 import { Decoration, EditorView, GutterMarker, gutter, keymap, lineNumbers, MatchDecorator, ViewPlugin, type DecorationSet } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { searchKeymap } from "@codemirror/search";
@@ -15,6 +15,7 @@ import type { RevealTarget, SymbolOccurrence } from "../workspace";
 type CodeEditorProps = {
   path: string;
   value: string;
+  readOnly?: boolean;
   onChange: (value: string) => void;
   onStage: () => void;
   diagnostics?: Array<{ severity: string; message: string; line: number; column: number }>;
@@ -142,9 +143,10 @@ function languageExtensions(path: string) {
   }
 }
 
-export default function CodeEditor({ path, value, onChange, onStage, diagnostics = [], completions = [], onOpenInclude, navigationSymbol = null, navigationOccurrences = [], navigationCurrentIndex = -1, onCursorSymbol, onNavigateOccurrence, onGoToDefinition, revealTarget, onRevealHandled }: CodeEditorProps) {
+export default function CodeEditor({ path, value, readOnly = false, onChange, onStage, diagnostics = [], completions = [], onOpenInclude, navigationSymbol = null, navigationOccurrences = [], navigationCurrentIndex = -1, onCursorSymbol, onNavigateOccurrence, onGoToDefinition, revealTarget, onRevealHandled }: CodeEditorProps) {
   const host = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const readOnlyCompartment = useRef(new Compartment()).current;
   const changeRef = useRef(onChange);
   const stageRef = useRef(onStage);
   const includeRef = useRef(onOpenInclude);
@@ -179,6 +181,7 @@ export default function CodeEditor({ path, value, onChange, onStage, diagnostics
             ...searchKeymap,
           ]),
           EditorView.lineWrapping,
+          readOnlyCompartment.of([EditorView.editable.of(!readOnly), EditorState.readOnly.of(readOnly)]),
           autocompletion({ override: [(context) => {
             const word = context.matchBefore(/[A-Za-z_][A-Za-z0-9_]*/);
             if (!word || (!context.explicit && word.from === word.to)) return null;
@@ -246,6 +249,14 @@ export default function CodeEditor({ path, value, onChange, onStage, diagnostics
     viewRef.current = view;
     return () => { if (cursorTimer.current !== null) window.clearTimeout(cursorTimer.current); viewRef.current = null; view.destroy(); };
   }, [path]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: readOnlyCompartment.reconfigure([EditorView.editable.of(!readOnly), EditorState.readOnly.of(readOnly)]),
+    });
+  }, [readOnly, readOnlyCompartment]);
 
   useEffect(() => {
     const view = viewRef.current;

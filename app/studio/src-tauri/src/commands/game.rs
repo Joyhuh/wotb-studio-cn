@@ -18,13 +18,13 @@ impl From<game::GameInstall> for GameInstallDto {
 }
 
 /// Auto-detect all installed game variants.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn game_detect() -> Vec<GameInstallDto> {
     game::detect_all().into_iter().map(Into::into).collect()
 }
 
 /// Validate a user-supplied game path.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn game_probe(path: String) -> Option<GameInstallDto> {
     game::probe(std::path::Path::new(&path)).map(Into::into)
 }

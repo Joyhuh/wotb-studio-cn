@@ -36,8 +36,21 @@ const LAST_GAME_KEY = "dava-resource-studio.lastgame.v1";
 const TUTORIAL_KEY = "dava-resource-studio.tutorial.v1";
 const normalizePath = (path: string) => path.replace(/\\/g, "/");
 
+function clampLayout(layout: PanelLayout): PanelLayout {
+  const viewport = typeof window === "undefined" ? 1400 : window.innerWidth;
+  const navCollapsed = typeof layout.navCollapsed === "boolean" ? layout.navCollapsed : DEFAULT_LAYOUT.navCollapsed;
+  const navWidth = Number.isFinite(layout.navWidth)
+    ? Math.min(320, Math.max(160, layout.navWidth))
+    : DEFAULT_LAYOUT.navWidth;
+  const availableTree = Math.max(240, viewport - (navCollapsed ? 56 : navWidth) - 360 - 8);
+  const treeWidth = Number.isFinite(layout.treeWidth)
+    ? Math.min(availableTree, Math.max(240, layout.treeWidth))
+    : Math.min(DEFAULT_LAYOUT.treeWidth, availableTree);
+  return { navWidth, treeWidth, navCollapsed };
+}
+
 function readLayout(): PanelLayout {
-  try { return { ...DEFAULT_LAYOUT, ...JSON.parse(localStorage.getItem(LAYOUT_KEY) ?? "{}") }; }
+  try { return clampLayout({ ...DEFAULT_LAYOUT, ...JSON.parse(localStorage.getItem(LAYOUT_KEY) ?? "{}") }); }
   catch { return DEFAULT_LAYOUT; }
 }
 
@@ -62,7 +75,11 @@ function App() {
   const [presenceStatus, setPresenceStatus] = useState<PresenceStatus>(DISABLED_PRESENCE_STATUS);
   const [presenceBusy, setPresenceBusy] = useState(false);
   const [dropActive, setDropActive] = useState(false);
+  const [applying, setApplying] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useRef<HTMLElement>(null);
+  const cancelDialogRef = useRef<HTMLButtonElement>(null);
+  const applyingRef = useRef(false);
   const requestId = useRef(0);
   const symbolRequestId = useRef(0);
   const revealRequestId = useRef(0);
@@ -75,6 +92,16 @@ function App() {
 
   useEffect(() => { localStorage.setItem(LAYOUT_KEY, JSON.stringify(workspace.layout)); }, [workspace.layout]);
   useEffect(() => { localStorage.setItem(TREE_KEY, JSON.stringify([...expanded])); }, [expanded]);
+  useEffect(() => {
+    const onResize = () => {
+      const next = clampLayout(workspaceRef.current.layout);
+      if (next.navWidth !== workspaceRef.current.layout.navWidth || next.treeWidth !== workspaceRef.current.layout.treeWidth) {
+        dispatch({ type: "SET_LAYOUT", layout: next });
+      }
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   // Files dragged onto the window are routed to the active tool（贴图 / 语音 / 拆解）。
   useEffect(() => {
@@ -161,7 +188,7 @@ function App() {
         resolved = await invoke<GameInstall | null>("game_probe", { path: dir }) ?? undefined;
         if (!resolved) { setStatus(`不是有效的游戏目录：${dir}`); return; }
       }
-      await invoke("vfs_open", { root: dir });
+      await invoke("vfs_open", { root: dir, force: false });
       const list = await invoke<VfsEntry[]>("vfs_list");
       setEntries(list.map((entry) => ({ ...entry, path: normalizePath(entry.path) })));
       setGameInstall(resolved);
@@ -173,6 +200,7 @@ function App() {
   }, []);
 
   const requestNavigation = useCallback((pending: Exclude<PendingNavigation, null>) => {
+    if (applyingRef.current) return;
     if (hasUnsavedWork(workspaceRef.current)) dispatch({ type: "SET_PENDING_NAVIGATION", pending });
     else if (pending.kind === "open-game") void performOpenGame(pending.path, pending.install);
     else if (pending.kind === "exit") void getCurrentWindow().destroy();
@@ -241,6 +269,7 @@ function App() {
   }, [requestNavigation]);
 
   const selectFile = useCallback(async (rawPath: string) => {
+    if (applyingRef.current) return;
     const path = normalizePath(rawPath);
     const existing = workspaceRef.current.tabs.find((tab) => tab.path === path);
     if (existing) { dispatch({ type: "ACTIVATE_TAB", path }); return; }
@@ -317,9 +346,10 @@ function App() {
   const stageTab = useCallback(async (path: string) => {
     const tab = workspaceRef.current.tabs.find((item) => item.path === path);
     if (!tab || tab.status !== "draft") return true;
+    const content = tab.draft;
     try {
-      await invoke("vfs_write", { vpath: path, data: Array.from(new TextEncoder().encode(tab.draft)) });
-      dispatch({ type: "MARK_STAGED", paths: [path] });
+      await invoke("vfs_write", { vpath: path, data: Array.from(new TextEncoder().encode(content)) });
+      dispatch({ type: "MARK_STAGED", entries: [{ path, content }] });
       setStatus(`已暂存 ${path}`);
       return true;
     } catch (error) {
@@ -329,22 +359,36 @@ function App() {
   }, []);
 
   const stageDrafts = useCallback(async (tabs: OpenTab[]) => {
-    const drafts = tabs.filter((tab) => tab.status === "draft");
-    for (const tab of drafts) await invoke("vfs_write", { vpath: tab.path, data: Array.from(new TextEncoder().encode(tab.draft)) });
-    if (drafts.length) dispatch({ type: "MARK_STAGED", paths: drafts.map((tab) => tab.path) });
+    const entries = tabs
+      .filter((tab) => tab.status === "draft")
+      .map((tab) => ({ path: tab.path, content: tab.draft }));
+    for (const entry of entries) {
+      await invoke("vfs_write", { vpath: entry.path, data: Array.from(new TextEncoder().encode(entry.content)) });
+    }
+    if (entries.length) dispatch({ type: "MARK_STAGED", entries });
   }, []);
 
   const applyAll = useCallback(async () => {
+    if (applyingRef.current) return false;
+    applyingRef.current = true;
+    setApplying(true);
     try {
-      if (gameRunning) throw new Error("应用资源前请关闭《坦克世界闪击战》。");
       await stageDrafts(workspaceRef.current.tabs);
       await invoke("vfs_flush");
       dispatch({ type: "MARK_APPLIED" });
       try { setShaderIndex(await invoke<ShaderIndex>("shader_index")); } catch { /* keep the last usable index */ }
       setStatus("已将所有修改应用到游戏。");
       return true;
-    } catch (error) { await refreshStaged(); setStatus(`无法应用修改：${error}`); return false; }
-  }, [gameRunning, refreshStaged, stageDrafts]);
+    } catch (error) {
+      await refreshStaged().catch(() => {});
+      void refreshProcess();
+      setStatus(`无法应用修改：${error}`);
+      return false;
+    } finally {
+      applyingRef.current = false;
+      setApplying(false);
+    }
+  }, [refreshStaged, refreshProcess, stageDrafts]);
 
   const formatActive = useCallback(async () => {
     const tab = workspaceRef.current.tabs.find((item) => item.path === workspaceRef.current.activePath);
@@ -363,35 +407,64 @@ function App() {
   }, [selectFile, shaderIndex.files]);
 
   const revertActive = useCallback(async () => {
+    if (applyingRef.current) return;
     const tab = workspaceRef.current.tabs.find((item) => item.path === workspaceRef.current.activePath);
     if (!tab) return;
-    if (tab.status === "draft") { dispatch({ type: "DISCARD_DRAFT", path: tab.path }); return; }
+    if (tab.status === "draft") {
+      if (!confirm(`放弃 ${tab.path} 的未暂存修改？`)) return;
+      dispatch({ type: "DISCARD_DRAFT", path: tab.path });
+      return;
+    }
     if (tab.status === "staged") {
+      if (!confirm(`放弃已暂存的修改并还原 ${tab.path}？`)) return;
+      const startingDraft = tab.draft;
+      applyingRef.current = true;
+      setApplying(true);
       try {
         await invoke("vfs_discard_path", { vpath: tab.path });
         const bytes = await invoke<ArrayBuffer>("vfs_read", { vpath: tab.path });
         const content = new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(bytes));
+        const current = workspaceRef.current.tabs.find((item) => item.path === tab.path);
+        if (!current || current.draft !== startingDraft) {
+          await refreshStaged().catch(() => {});
+          setStatus(`${tab.path} 在还原期间有新输入，已取消还原并保留当前草稿。`);
+          return;
+        }
         dispatch({ type: "REVERT_TAB", path: tab.path, content });
         setStatus(`已还原 ${tab.path}`);
       } catch (error) { setStatus(`无法还原 ${tab.path}：${error}`); }
+      finally { applyingRef.current = false; setApplying(false); }
     }
-  }, []);
+  }, [refreshStaged]);
 
   const discardAll = useCallback(async () => {
+    if (applyingRef.current) return;
+    if (!confirm("放弃所有草稿和暂存修改？此操作不可撤销。")) return;
+    applyingRef.current = true;
+    setApplying(true);
     try {
+      const reloadable = workspaceRef.current.tabs
+        .filter((tab) => ["clean", "draft", "staged"].includes(tab.status))
+        .map((tab) => ({ path: tab.path, draft: tab.draft }));
       await invoke("vfs_discard");
       dispatch({ type: "SET_STAGED_PATHS", paths: [] });
-      const reloadable = workspaceRef.current.tabs.filter((tab) => ["clean", "draft", "staged"].includes(tab.status));
-      for (const tab of reloadable) {
-        const bytes = await invoke<ArrayBuffer>("vfs_read", { vpath: tab.path });
-        const content = new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(bytes));
-        dispatch({ type: "REVERT_TAB", path: tab.path, content });
+      let retained = 0;
+      for (const item of reloadable) {
+        try {
+          const bytes = await invoke<ArrayBuffer>("vfs_read", { vpath: item.path });
+          const content = new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(bytes));
+          const current = workspaceRef.current.tabs.find((tab) => tab.path === item.path);
+          if (!current || current.draft !== item.draft) { retained += 1; continue; }
+          dispatch({ type: "REVERT_TAB", path: item.path, content });
+        } catch { retained += 1; }
       }
-      setStatus("已放弃所有草稿和暂存修改。");
+      setStatus(retained > 0 ? `已丢弃暂存修改；${retained} 个标签在重载期间有新输入或无法读取，已保留。` : "已放弃所有草稿和暂存修改。");
     } catch (error) { setStatus(`无法放弃修改：${error}`); }
+    finally { applyingRef.current = false; setApplying(false); }
   }, []);
 
   const closeTab = useCallback((path: string) => {
+    if (applyingRef.current) return;
     const tab = workspaceRef.current.tabs.find((item) => item.path === path);
     if (tab?.status === "draft") dispatch({ type: "SET_PENDING_NAVIGATION", pending: { kind: "close-tab", path } });
     else dispatch({ type: "CLOSE_TAB", path });
@@ -400,6 +473,9 @@ function App() {
   const finishPending = useCallback(async (choice: "save" | "discard" | "cancel") => {
     const pending = workspaceRef.current.pendingNavigation;
     if (!pending || choice === "cancel") { dispatch({ type: "SET_PENDING_NAVIGATION", pending: null }); return; }
+    if (applyingRef.current) return;
+    applyingRef.current = true;
+    setApplying(true);
     try {
       if (pending.kind === "close-tab") {
         if (choice === "save" && !await stageTab(pending.path)) return;
@@ -413,11 +489,13 @@ function App() {
       }
       dispatch({ type: "SET_PENDING_NAVIGATION", pending: null });
     } catch (error) { setStatus(`无法处理未保存的修改：${error}`); }
+    finally { applyingRef.current = false; setApplying(false); }
   }, [performOpenGame, stageDrafts, stageTab]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey)) return;
+      if (workspaceRef.current.pendingNavigation || applyingRef.current) return;
       if (event.key.toLowerCase() === "p") { event.preventDefault(); setActiveView("files"); requestAnimationFrame(() => searchRef.current?.focus()); }
       if (event.key.toLowerCase() === "w" && workspaceRef.current.activePath) { event.preventDefault(); closeTab(workspaceRef.current.activePath); }
       if (event.key.toLowerCase() === "s") {
@@ -447,15 +525,41 @@ function App() {
   const pending = workspace.pendingNavigation;
   const dialogText = pending?.kind === "close-tab" ? `关闭前是否保存 ${pending.path} 的修改？` : "继续前是否应用所有修改？";
 
+  useEffect(() => {
+    if (!pending) return;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    cancelDialogRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        if (applyingRef.current) return;
+        event.preventDefault();
+        dispatch({ type: "SET_PENDING_NAVIGATION", pending: null });
+        return;
+      }
+      if (event.key !== "Tab" || !dialogRef.current) return;
+      const buttons = Array.from(dialogRef.current.querySelectorAll<HTMLButtonElement>("button:not([disabled])"));
+      if (buttons.length === 0) { event.preventDefault(); return; }
+      const first = buttons[0];
+      const last = buttons[buttons.length - 1];
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      previous?.focus?.();
+    };
+  }, [pending]);
+
   return (
     <div className="app-shell" style={{ "--nav-width": `${workspace.layout.navCollapsed ? 56 : workspace.layout.navWidth}px`, "--tree-width": `${workspace.layout.treeWidth}px` } as React.CSSProperties}>
-      <Sidebar activeView={activeView} collapsed={workspace.layout.navCollapsed} onViewChange={setActiveView} onBrowse={browse} onToggle={() => dispatch({ type: "SET_LAYOUT", layout: { navCollapsed: !workspace.layout.navCollapsed } })} />
+      <Sidebar activeView={activeView} collapsed={workspace.layout.navCollapsed} onViewChange={(view) => { if (!applyingRef.current) setActiveView(view); }} onBrowse={browse} onToggle={() => dispatch({ type: "SET_LAYOUT", layout: { navCollapsed: !workspace.layout.navCollapsed } })} />
       {!workspace.layout.navCollapsed && <div className="resize-handle nav-resize" onPointerDown={(event) => startResize("navWidth", event)} />}
       <section className="panel-left">
         {activeView === "files" ? <ErrorBoundary label="文件树"><FileTree ref={searchRef} entries={entries} selected={workspace.activePath} onSelect={selectFile} expanded={expanded} onExpandedChange={setExpanded} /></ErrorBoundary> : <div className="settings-placeholder"><h2>{activeView === "graphics" ? "运行时" : activeView === "playground" ? "工作流" : activeView === "cache" ? "缓存工具" : activeView === "textures" ? "贴图工坊" : activeView === "voice" ? "语音包" : activeView === "voicecraft" ? "语音包制作" : activeView === "tts" ? "语音生成" : activeView === "unpack" ? "拆解 DVPL" : activeView === "help" ? "帮助" : "设置"}</h2><p className="muted">{gameInstall ? gameInstall.path : "请先打开游戏安装目录。"}</p>{shaderIndex.cycles.length > 0 && <p className="warning-banner">{shaderIndex.cycles.length} 个着色器包含循环。</p>}</div>}
       </section>
       <div className="resize-handle tree-resize" onPointerDown={(event) => startResize("treeWidth", event)} />
-      {activeView === "files" && <ErrorBoundary label="编辑器"><Editor tabs={workspace.tabs} activePath={workspace.activePath} onActivate={(path) => dispatch({ type: "ACTIVATE_TAB", path })} onClose={closeTab} onEdit={(path, draft) => dispatch({ type: "EDIT_TAB", path, draft })} onStage={(path) => void stageTab(path)} onApplyAll={() => void applyAll()} onDiscardActive={() => void revertActive()} onDiscardAll={() => void discardAll()} hasUnsavedWork={hasUnsavedWork(workspace)} diagnostics={diagnostics} materialSummary={materialSummary} shaderInfo={activeShader} shaderCompletions={[...new Set([...shaderIndex.macros, "uniform", "property", "fragment_in", "fragment_out", "vertex_in", "vertex_out", "sampler2D", "samplerCUBE", "half", "half2", "half3", "half4", "float", "float2", "float3", "float4"])]} onFormat={() => void formatActive()} onOpenInclude={openInclude} symbolNavigation={workspace.symbolNavigation} onPreviewSymbol={previewSymbol} onPinSymbol={pinSymbol} onTogglePin={() => dispatch({ type: "SET_SYMBOL_PINNED", pinned: !workspace.symbolNavigation.pinned })} onClearSymbol={() => dispatch({ type: "CLEAR_SYMBOL_MAP" })} onPreviousOccurrence={() => navigateByOffset(-1)} onNextOccurrence={() => navigateByOffset(1)} onNavigateOccurrence={(occurrence) => void navigateOccurrence(occurrence)} onGoToDefinition={goToDefinition} onRevealHandled={() => dispatch({ type: "SET_REVEAL_TARGET", target: null })} /></ErrorBoundary>}
+      {activeView === "files" && <ErrorBoundary label="编辑器"><Editor tabs={workspace.tabs} activePath={workspace.activePath} busy={applying} onActivate={(path) => { if (!applyingRef.current) dispatch({ type: "ACTIVATE_TAB", path }); }} onClose={closeTab} onEdit={(path, draft) => dispatch({ type: "EDIT_TAB", path, draft })} onStage={(path) => void stageTab(path)} onApplyAll={() => void applyAll()} onDiscardActive={() => void revertActive()} onDiscardAll={() => void discardAll()} hasUnsavedWork={hasUnsavedWork(workspace)} diagnostics={diagnostics} materialSummary={materialSummary} shaderInfo={activeShader} shaderCompletions={[...new Set([...shaderIndex.macros, "uniform", "property", "fragment_in", "fragment_out", "vertex_in", "vertex_out", "sampler2D", "samplerCUBE", "half", "half2", "half3", "half4", "float", "float2", "float3", "float4"])]} onFormat={() => void formatActive()} onOpenInclude={openInclude} symbolNavigation={workspace.symbolNavigation} onPreviewSymbol={previewSymbol} onPinSymbol={pinSymbol} onTogglePin={() => dispatch({ type: "SET_SYMBOL_PINNED", pinned: !workspace.symbolNavigation.pinned })} onClearSymbol={() => dispatch({ type: "CLEAR_SYMBOL_MAP" })} onPreviousOccurrence={() => navigateByOffset(-1)} onNextOccurrence={() => navigateByOffset(1)} onNavigateOccurrence={(occurrence) => void navigateOccurrence(occurrence)} onGoToDefinition={goToDefinition} onRevealHandled={() => dispatch({ type: "SET_REVEAL_TARGET", target: null })} /></ErrorBoundary>}
       {activeView === "graphics" && <div className="tool-host"><ErrorBoundary label="画质"><GraphicsView running={gameRunning} onStatus={setStatus} /></ErrorBoundary></div>}
       {activeView === "playground" && <div className="tool-host"><ErrorBoundary label="实验场"><PlaygroundView running={gameRunning} hasChanges={hasUnsavedWork(workspace)} onApply={applyAll} onRefreshProcess={refreshProcess} onStatus={setStatus} /></ErrorBoundary></div>}
       {activeView === "cache" && <div className="tool-host"><ErrorBoundary label="着色器缓存"><ShaderCacheView running={gameRunning} onStatus={setStatus} /></ErrorBoundary></div>}
@@ -468,7 +572,7 @@ function App() {
       {activeView === "help" && <ErrorBoundary label="使用指南"><HelpView firstRun={firstRun} onStart={finishTutorial} /></ErrorBoundary>}
       <StatusBar gameInstall={gameInstall} isDirty={workspace.stagedPaths.length > 0 || workspace.tabs.some((tab) => tab.status === "draft")} status={status} />
 
-      {pending && <div className="modal-backdrop" role="presentation"><section className="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="confirm-title"><h2 id="confirm-title">未保存的修改</h2><p>{dialogText}</p><div className="dialog-actions"><button className="ghost" onClick={() => void finishPending("cancel")}>取消</button><button className="danger-btn" onClick={() => void finishPending("discard")}>放弃</button><button className="primary" onClick={() => void finishPending("save")}>{pending.kind === "close-tab" ? "暂存并关闭" : "全部应用"}</button></div></section></div>}
+      {pending && <div className="modal-backdrop" role="presentation"><section ref={dialogRef} className="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="confirm-title"><h2 id="confirm-title">未保存的修改</h2><p>{dialogText}</p><div className="dialog-actions"><button ref={cancelDialogRef} className="ghost" disabled={applying} onClick={() => void finishPending("cancel")}>取消</button><button className="danger-btn" disabled={applying} onClick={() => void finishPending("discard")}>放弃</button><button className="primary" disabled={applying} onClick={() => void finishPending("save")}>{pending.kind === "close-tab" ? "暂存并关闭" : "全部应用"}</button></div></section></div>}
       {dropActive && <div className="drop-overlay"><div className="drop-overlay-card">松开文件以导入</div></div>}
     </div>
   );

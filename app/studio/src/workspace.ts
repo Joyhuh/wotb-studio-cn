@@ -65,7 +65,7 @@ export type WorkspaceAction =
   | { type: "LOAD_ERROR"; path: string; requestId: number; error: string }
   | { type: "ACTIVATE_TAB"; path: string }
   | { type: "EDIT_TAB"; path: string; draft: string }
-  | { type: "MARK_STAGED"; paths: string[] }
+  | { type: "MARK_STAGED"; entries: { path: string; content: string }[] }
   | { type: "MARK_APPLIED" }
   | { type: "DISCARD_DRAFT"; path: string }
   | { type: "REVERT_TAB"; path: string; content: string }
@@ -127,12 +127,24 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           : tab),
       };
     case "MARK_STAGED": {
-      const paths = action.paths.map(normalize);
+      const entries = action.entries.map((entry) => ({ path: normalize(entry.path), content: entry.content }));
+      const paths = entries.map((entry) => entry.path);
       const stagedPaths = [...new Set([...state.stagedPaths, ...paths])].sort();
       return {
         ...state,
         stagedPaths,
-        tabs: state.tabs.map((tab) => paths.includes(tab.path) ? { ...tab, original: tab.draft, status: "staged" } : tab),
+        tabs: state.tabs.map((tab) => {
+          const entry = entries.find((item) => item.path === tab.path);
+          if (!entry) return tab;
+          // The backend now holds `entry.content`. Only mark the tab as staged
+          // when the editor still shows that exact snapshot; otherwise keep the
+          // newer draft so the next "apply" writes it too.
+          return {
+            ...tab,
+            original: entry.content,
+            status: tab.draft === entry.content ? "staged" : "draft",
+          };
+        }),
       };
     }
     case "MARK_APPLIED":
@@ -156,7 +168,17 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       return { ...state, tabs: [], activePath: null, stagedPaths: [], symbolNavigation: { symbol: null, pinned: false, loading: false, error: null, requestId: state.symbolNavigation.requestId, map: null, currentIndex: -1, reveal: null } };
     case "SET_STAGED_PATHS": {
       const paths = action.paths.map(normalize).sort();
-      return { ...state, stagedPaths: paths, tabs: state.tabs.map((tab) => tab.status === "draft" ? tab : { ...tab, status: paths.includes(tab.path) ? "staged" : "clean" }) };
+      return {
+        ...state,
+        stagedPaths: paths,
+        tabs: state.tabs.map((tab) => {
+          // Binary, error and loading tabs have no editable draft; never turn
+          // them into an empty "clean" document when the backend state changes.
+          if (tab.status !== "clean" && tab.status !== "staged") return tab;
+          if (paths.includes(tab.path)) return { ...tab, status: "staged" };
+          return { ...tab, status: tab.draft === tab.original ? "clean" : "draft" };
+        }),
+      };
     }
     case "SET_LAYOUT":
       return { ...state, layout: { ...state.layout, ...action.layout } };
@@ -173,7 +195,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     case "SET_SYMBOL_PINNED":
       return { ...state, symbolNavigation: { ...state.symbolNavigation, pinned: action.pinned } };
     case "CLEAR_SYMBOL_MAP":
-      return { ...state, symbolNavigation: { symbol: null, pinned: false, loading: false, error: null, requestId: state.symbolNavigation.requestId, map: null, currentIndex: -1, reveal: null } };
+      return { ...state, symbolNavigation: { symbol: null, pinned: false, loading: false, error: null, requestId: state.symbolNavigation.requestId + 1, map: null, currentIndex: -1, reveal: null } };
     case "SET_SYMBOL_INDEX":
       return { ...state, symbolNavigation: { ...state.symbolNavigation, currentIndex: action.index } };
     case "SET_REVEAL_TARGET":

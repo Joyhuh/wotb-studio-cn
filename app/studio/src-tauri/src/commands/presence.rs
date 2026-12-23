@@ -342,7 +342,7 @@ fn disconnected_status() -> PresenceStatus {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn presence_set_enabled(
     enabled: bool,
     state: State<'_, crate::AppState>,
@@ -350,7 +350,7 @@ pub fn presence_set_enabled(
     state.presence.set_enabled(enabled)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn presence_set_activity(
     activity: PresenceActivity,
     state: State<'_, crate::AppState>,
@@ -358,7 +358,7 @@ pub fn presence_set_activity(
     state.presence.set_activity(activity)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn presence_status(state: State<'_, crate::AppState>) -> PresenceStatus {
     state.presence.status()
 }

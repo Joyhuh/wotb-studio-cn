@@ -65,7 +65,7 @@ pub struct SymbolMapDto {
 
 const MAX_SYMBOL_OCCURRENCES: usize = 2_000;
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn resource_validate(kind: String, text: String) -> Vec<DiagnosticDto> {
     if !matches!(kind.as_str(), "yaml" | "material" | "json") {
         return Vec::new();
@@ -83,7 +83,7 @@ pub fn resource_validate(kind: String, text: String) -> Vec<DiagnosticDto> {
     result.err().map(|(message, line, column)| vec![DiagnosticDto { severity: "error", message, line, column }]).unwrap_or_default()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn resource_format(kind: String, text: String) -> Result<String, String> {
     match kind.as_str() {
         "yaml" | "material" => {
@@ -102,7 +102,7 @@ fn yaml_strings(value: Option<&serde_yaml::Value>) -> Vec<String> {
     value.and_then(|v| v.as_sequence()).map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_owned)).collect()).unwrap_or_default()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn material_inspect(text: String) -> Result<MaterialSummaryDto, String> {
     let root: serde_yaml::Value = serde_yaml::from_str(&text).map_err(|e| e.to_string())?;
     let material = root.get("Material").unwrap_or(&root);
@@ -221,10 +221,10 @@ fn build_shader_index(state: &State<AppState>) -> Result<ShaderIndexDto, String>
     Ok(ShaderIndexDto { files, macros: macros.into_iter().collect(), cycles })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn shader_index(state: State<AppState>) -> Result<ShaderIndexDto, String> { build_shader_index(&state) }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn shader_references(symbol: String, state: State<AppState>) -> Result<Vec<String>, String> {
     let guard = state.vfs.lock().unwrap();
     let vfs = guard.as_ref().ok_or("No game directory open.")?;
@@ -335,7 +335,7 @@ fn collect_shader_scope(
     documents.insert(path.to_owned(), text);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn shader_symbol_map(path: String, symbol: String, state: State<AppState>) -> Result<SymbolMapDto, String> {
     let guard = state.vfs.lock().unwrap();
     let vfs = guard.as_ref().ok_or("No game directory open.")?;
