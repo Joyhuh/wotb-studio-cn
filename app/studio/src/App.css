@@ -154,6 +154,21 @@ button:disabled { cursor: not-allowed; opacity: .42; }
 .backup-list code { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .backup-meta { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .backup-meta small { color: var(--muted); font-size: 10px; }
+.editor-body { display: flex; }
+.editor-main { flex: 1; min-width: 0; height: 100%; min-height: 0; overflow: hidden; }
+.text-backup-panel { width: 300px; flex: none; height: 100%; overflow: auto; padding: 12px; background: var(--surface); border-left: 1px solid var(--border); font-size: 11px; }
+.backup-panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.backup-panel-head h3 { margin: 0 0 2px; font-size: 12px; letter-spacing: .06em; }
+.backup-panel-head small { display: block; max-width: 150px; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
+.backup-help { margin: 0 0 10px; line-height: 1.5; }
+.text-backup-panel .backup-list { margin-top: 4px; }
+.text-backup-panel .backup-list > div { flex-wrap: wrap; }
+.text-backup-panel .backup-meta { flex: 1; }
+.backup-confirm { display: flex; flex: none; gap: 6px; }
+.backup-confirm-note { margin: 8px 0; line-height: 1.5; }
+.backup-prune-confirm { margin-top: 10px; padding: 10px; border: 1px solid var(--border); border-radius: 6px; background: rgba(244,193,93,.06); line-height: 1.5; }
+.backup-prune-confirm p { margin: 0 0 8px; }
+.backup-prune { margin-top: 10px; }
 .texture-slot.advanced { border-color: rgba(244,193,93,.28); }
 .advanced-tag { margin-left: 6px; padding: 1px 5px; border-radius: 999px; color: #f4c15d; background: rgba(244,193,93,.1); font: normal 10px/1.4 ui-sans-serif, system-ui, sans-serif; white-space: nowrap; }
 .composed-preview { margin: 10px 0 4px; display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }

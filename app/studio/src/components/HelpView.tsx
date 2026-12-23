@@ -86,7 +86,7 @@ const STEPS: Step[] = [
     title: "直接改配置文件（进阶）",
     body: (
       <>
-        <p>「文件」页可以浏览 <code>Data</code> 下所有资源。YAML、XML、material、JSON 可以直接编辑，<code>Ctrl+S</code> 暂存，<code>Ctrl+Shift+S</code> 全部应用。</p>
+        <p>「文件」页可以浏览 <code>Data</code> 下所有资源。YAML、XML、material、JSON 可以直接编辑，<code>Ctrl+S</code> 暂存，<code>Ctrl+Shift+S</code> 全部应用。工具栏的「备份」可查看、恢复或清理应用修改前的自动备份。</p>
         <p className="help-note">SC2 模型、DDS/PVR 贴图等二进制文件当前只显示字节数，不提供预览或编辑。</p>
       </>
     ),
@@ -96,7 +96,8 @@ const STEPS: Step[] = [
     title: "安全提示",
     body: (
       <ul>
-        <li>写入前会在同目录生成 <code>.bak_</code> 备份；贴图和语音页可以直接选择备份恢复，文本资源备份目前需按文件名手动取回。</li>
+        <li>写入前会在同目录生成 <code>.bak_</code> 备份；贴图、语音和文件页的「备份」面板都可以选择备份恢复，恢复前会先备份当前版本。</li>
+        <li>文件打开后如果被其他程序改动，「全部应用」会取消本次写入并保留暂存。请重新打开文件确认磁盘上的新内容后再修改。</li>
         <li>建议先手动备份一份 <code>Data</code> 目录，再动手改。</li>
         <li>这个工具与 Wargaming / Lesta 官方无关，使用风险自负。</li>
       </ul>

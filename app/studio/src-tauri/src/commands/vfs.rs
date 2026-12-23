@@ -134,3 +134,60 @@ pub fn vfs_discard_path(vpath: String, state: State<AppState>) -> Result<bool, S
         None => Err("尚未打开游戏目录。".into()),
     }
 }
+
+#[derive(Debug, Serialize)]
+pub struct TextBackupDto {
+    pub name: String,
+    pub stamp: u64,
+    pub seq: u32,
+    pub size: u64,
+    /// The oldest backup is the original version of the file.
+    pub original: bool,
+}
+
+/// List the automatic backups of one resource's on-disk file, newest first.
+#[tauri::command(async)]
+pub fn vfs_backups(vpath: String, state: State<AppState>) -> Result<Vec<TextBackupDto>, String> {
+    let guard = state.vfs.lock().map_err(|_| "应用 VFS 状态异常，请重启工具。".to_string())?;
+    let vfs = guard.as_ref().ok_or_else(|| "尚未打开游戏目录。".to_string())?;
+    let backing = vfs.backing_path(Path::new(&vpath)).map_err(|e| e.to_string())?;
+    let entries = resourcefs::list_file_backups(&backing);
+    let oldest = entries.last().map(|backup| backup.name.clone());
+    Ok(entries
+        .into_iter()
+        .map(|backup| TextBackupDto {
+            original: oldest.as_deref() == Some(backup.name.as_str()),
+            name: backup.name,
+            stamp: backup.stamp,
+            seq: backup.seq,
+            size: backup.size,
+        })
+        .collect())
+}
+
+/// Restore one automatic backup over the on-disk resource. The current file is
+/// itself backed up first. Files with unapplied staged edits are refused so an
+/// editor draft can never silently override the restored version later.
+#[tauri::command(async)]
+pub fn vfs_restore_backup(vpath: String, backup_name: String, state: State<AppState>) -> Result<(), String> {
+    super::runtime::ensure_game_stopped()?;
+    let mut guard = state.vfs.lock().map_err(|_| "应用 VFS 状态异常，请重启工具。".to_string())?;
+    let vfs = guard.as_mut().ok_or_else(|| "尚未打开游戏目录。".to_string())?;
+    let path = Path::new(&vpath);
+    if vfs.dirty_paths().iter().any(|dirty| dirty.as_path() == path) {
+        return Err("该文件有尚未应用的修改，请先应用或放弃修改，再恢复备份。".into());
+    }
+    let backing = vfs.backing_path(path).map_err(|e| e.to_string())?;
+    resourcefs::restore_file_backup(&backing, &backup_name).map_err(|e| format!("{e:#}"))?;
+    vfs.forget_baseline(path);
+    Ok(())
+}
+
+/// Delete old backups, always keeping the original and the newest `keep - 1`.
+#[tauri::command(async)]
+pub fn vfs_prune_backups(vpath: String, keep: usize, state: State<AppState>) -> Result<usize, String> {
+    let guard = state.vfs.lock().map_err(|_| "应用 VFS 状态异常，请重启工具。".to_string())?;
+    let vfs = guard.as_ref().ok_or_else(|| "尚未打开游戏目录。".to_string())?;
+    let backing = vfs.backing_path(Path::new(&vpath)).map_err(|e| e.to_string())?;
+    resourcefs::prune_file_backups(&backing, keep).map_err(|e| format!("{e:#}"))
+}

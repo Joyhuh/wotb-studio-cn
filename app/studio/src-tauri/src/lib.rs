@@ -48,6 +48,9 @@ pub fn run() {
             commands::vfs::vfs_is_dirty,
             commands::vfs::vfs_dirty_paths,
             commands::vfs::vfs_discard_path,
+            commands::vfs::vfs_backups,
+            commands::vfs::vfs_restore_backup,
+            commands::vfs::vfs_prune_backups,
             // resource intelligence
             commands::resource::resource_validate,
             commands::resource::resource_format,

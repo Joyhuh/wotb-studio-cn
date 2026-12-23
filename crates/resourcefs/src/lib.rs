@@ -23,6 +23,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use std::{
+    cell::RefCell,
     collections::HashMap,
     fs,
     fs::OpenOptions,
@@ -75,6 +76,17 @@ pub struct DiskVfs {
     root: PathBuf,
     /// Staged writes: virtual path → pending bytes.
     dirty: HashMap<PathBuf, Vec<u8>>,
+    /// On-disk state each staged path was based on, captured when it was first
+    /// read (or first staged). `flush` refuses to overwrite an externally
+    /// changed file. `RefCell` lets `read(&self)` refresh this snapshot.
+    baseline: RefCell<HashMap<PathBuf, DiskFingerprint>>,
+}
+
+/// Cheap content fingerprint used only to notice unexpected on-disk changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskFingerprint {
+    Missing,
+    Present { len: u64, hash: u64 },
 }
 
 impl DiskVfs {
@@ -83,6 +95,7 @@ impl DiskVfs {
         Self {
             root: root.to_path_buf(),
             dirty: HashMap::new(),
+            baseline: RefCell::new(HashMap::new()),
         }
     }
 
@@ -171,6 +184,40 @@ impl DiskVfs {
         let dvpl = with_dvpl_ext(&self.root.join(vpath));
         dvpl.exists()
     }
+
+    /// The real on-disk file `flush` would replace for `vpath` (whether or not
+    /// it currently exists). Used by the text-backup commands.
+    pub fn backing_path(&self, vpath: &Path) -> Result<PathBuf> {
+        validate_vpath(vpath)?;
+        if self.backing_is_dvpl(vpath) {
+            Ok(with_dvpl_ext(&self.root.join(vpath)))
+        } else {
+            Ok(self.root.join(vpath))
+        }
+    }
+
+    /// Forget the read snapshot for a path after the backing file was replaced
+    /// outside the normal flush pipeline (for example when restoring a backup).
+    pub fn forget_baseline(&mut self, path: &Path) {
+        self.baseline.borrow_mut().remove(path);
+    }
+
+    fn fingerprint_backing(&self, vpath: &Path) -> Result<DiskFingerprint> {
+        let backing = self.backing_path(vpath)?;
+        match fs::metadata(&backing) {
+            Ok(meta) if meta.is_file() => match fs::read(&backing) {
+                Ok(bytes) => Ok(DiskFingerprint::Present {
+                    len: bytes.len() as u64,
+                    hash: content_hash(&bytes),
+                }),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(DiskFingerprint::Missing),
+                Err(error) => Err(error).with_context(|| format!("read {}", backing.display())),
+            },
+            Ok(_) => Ok(DiskFingerprint::Missing),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(DiskFingerprint::Missing),
+            Err(error) => Err(error).with_context(|| format!("inspect {}", backing.display())),
+        }
+    }
 }
 
 impl Vfs for DiskVfs {
@@ -188,22 +235,48 @@ impl Vfs for DiskVfs {
         let bytes = fs::read(&real)
             .with_context(|| format!("read {}", real.display()))?;
 
-        if has_dvpl_ext(&real) {
+        let result = if has_dvpl_ext(&real) {
             dvpl::unpack(&bytes)
                 .with_context(|| format!("unpack {}", real.display()))
         } else {
             Ok(bytes)
+        };
+        if result.is_ok() {
+            let fingerprint = self.fingerprint_backing(path)?;
+            self.baseline.borrow_mut().insert(path.to_path_buf(), fingerprint);
         }
+        result
     }
 
     fn write(&mut self, path: &Path, data: Vec<u8>) -> Result<()> {
         validate_vpath(path)?;
+        if !self.baseline.borrow().contains_key(path) {
+            let fingerprint = self.fingerprint_backing(path)?;
+            self.baseline.borrow_mut().insert(path.to_path_buf(), fingerprint);
+        }
         self.dirty.insert(path.to_path_buf(), data);
         Ok(())
     }
 
     fn flush(&mut self) -> Result<()> {
         let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(self.dirty.len());
+        // Refuse the whole batch if any file changed on disk since it was read.
+        let mut conflicts: Vec<String> = Vec::new();
+        for vpath in self.dirty.keys() {
+            let expected = self.baseline.borrow().get(vpath).copied().unwrap_or(DiskFingerprint::Missing);
+            let current = self.fingerprint_backing(vpath)?;
+            if expected != current {
+                conflicts.push(vpath.to_string_lossy().into_owned());
+            }
+        }
+        if !conflicts.is_empty() {
+            conflicts.sort();
+            return Err(anyhow!(
+                "检测到外部修改，已取消应用：{}。请重新打开这些文件确认磁盘内容后再修改。",
+                conflicts.join("、")
+            ));
+        }
+        let mut baselines: Vec<(PathBuf, DiskFingerprint)> = Vec::with_capacity(self.dirty.len());
         for (vpath, data) in &self.dirty {
             validate_vpath(vpath).with_context(|| format!("invalid virtual path {}", vpath.display()))?;
             let real_path = if self.backing_is_dvpl(vpath) {
@@ -220,12 +293,19 @@ impl Vfs for DiskVfs {
             } else {
                 data.clone()
             };
+            baselines.push((vpath.clone(), DiskFingerprint::Present { len: on_disk.len() as u64, hash: content_hash(&on_disk) }));
             files.push((real_path, on_disk));
         }
         // Prepare every temp file and backup before the first rename. If a
         // commit fails, already committed targets are restored from backups.
         write_files_atomic(&files)?;
         self.dirty.clear();
+        {
+            let mut baseline = self.baseline.borrow_mut();
+            for (vpath, fingerprint) in baselines {
+                baseline.insert(vpath, fingerprint);
+            }
+        }
         Ok(())
     }
 
@@ -429,6 +509,113 @@ pub fn copy_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
     write_atomic(dst, &data)
 }
 
+/// FNV-1a. This is a change detector, not a password or signature hash.
+fn content_hash(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// A `.bak_<timestamp>[_sequence]` sibling of a game resource.
+#[derive(Debug, Clone)]
+pub struct FileBackup {
+    pub path: PathBuf,
+    pub name: String,
+    pub stamp: u64,
+    pub seq: u32,
+    pub size: u64,
+}
+
+/// Backups of one file ordered oldest first (the first entry is the original).
+fn backups_oldest_first(path: &Path) -> Vec<FileBackup> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{}.bak_", name.to_string_lossy());
+    let Ok(reader) = fs::read_dir(parent) else { return Vec::new(); };
+    let mut entries = Vec::new();
+    for entry in reader.flatten() {
+        if !entry.file_type().map(|kind| kind.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix(&prefix) else { continue; };
+        let mut parts = rest.split('_');
+        let Some(stamp) = parts.next().and_then(|value| value.parse::<u64>().ok()) else { continue; };
+        let seq = match parts.next() {
+            None => 0,
+            Some(value) => match value.parse::<u32>() {
+                Ok(seq) => seq,
+                Err(_) => continue,
+            },
+        };
+        if parts.next().is_some() {
+            continue;
+        }
+        let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+        entries.push(FileBackup { path: entry.path(), name, stamp, seq, size });
+    }
+    entries.sort_by_key(|backup| (backup.stamp, backup.seq));
+    entries
+}
+
+/// All backups belonging to `path`, newest first. Older releases wrote second
+/// timestamps without a sequence; numeric sorting still orders them correctly.
+pub fn list_file_backups(path: &Path) -> Vec<FileBackup> {
+    let mut entries = backups_oldest_first(path);
+    entries.reverse();
+    entries
+}
+
+/// Put one backup of `path` back in place. Only backups created for this exact
+/// file name are accepted. The version being replaced is first saved as a new
+/// backup, so a restore can itself be undone.
+pub fn restore_file_backup(path: &Path, backup_name: &str) -> Result<()> {
+    if backup_name.is_empty() || backup_name.contains(['/', '\\']) || backup_name == "." || backup_name == ".." {
+        return Err(anyhow!("无效的备份文件名"));
+    }
+    let backup = backups_oldest_first(path)
+        .into_iter()
+        .find(|entry| entry.name == backup_name)
+        .ok_or_else(|| anyhow!("指定的备份不属于该文件：{backup_name}"))?;
+    let bytes = fs::read(&backup.path).with_context(|| format!("read backup {}", backup.path.display()))?;
+    if path.is_file() {
+        backup_file(path).with_context(|| format!("backup current {}", path.display()))?;
+    }
+    write_atomic(path, &bytes).with_context(|| format!("restore {}", path.display()))
+}
+
+/// Remove old backups while always keeping the oldest (original) backup and the
+/// newest `keep - 1` entries. Returns the number of deleted files.
+pub fn prune_file_backups(path: &Path, keep: usize) -> Result<usize> {
+    if keep == 0 {
+        return Err(anyhow!("至少保留 1 份备份（最早的原版）"));
+    }
+    let entries = backups_oldest_first(path);
+    if entries.len() <= keep {
+        return Ok(0);
+    }
+    let mut retained = std::collections::HashSet::new();
+    retained.insert(entries[0].name.clone());
+    if keep > 1 {
+        for backup in entries.iter().skip(entries.len() - (keep - 1)) {
+            retained.insert(backup.name.clone());
+        }
+    }
+    let mut removed = 0usize;
+    for backup in entries {
+        if retained.contains(&backup.name) {
+            continue;
+        }
+        fs::remove_file(&backup.path).with_context(|| format!("remove backup {}", backup.path.display()))?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
 fn has_dvpl_ext(path: &Path) -> bool {
     path.extension().map(|e| e == "dvpl").unwrap_or(false)
 }
@@ -590,5 +777,91 @@ mod tests {
         assert!(vfs.is_dirty(), "failed flush must keep pending edits");
         assert_eq!(fs::read(&a).unwrap(), original, "already committed target must be restored");
         assert!(dir.path().join("b.txt").is_dir());
+    }
+
+    #[test]
+    fn text_backups_are_listed_restored_and_pruned() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("file.txt");
+        fs::write(&path, b"v0").unwrap();
+        let b1 = backup_file(&path).unwrap();
+        fs::write(&path, b"v1").unwrap();
+        let b2 = backup_file(&path).unwrap();
+        fs::write(&path, b"v2").unwrap();
+        let b3 = backup_file(&path).unwrap();
+        let n1 = b1.file_name().unwrap().to_string_lossy().into_owned();
+        let n2 = b2.file_name().unwrap().to_string_lossy().into_owned();
+        let n3 = b3.file_name().unwrap().to_string_lossy().into_owned();
+        fs::write(dir.path().join("file.txt.bak_123_not-a-sequence"), b"junk").unwrap();
+        fs::write(dir.path().join("other.txt.bak_456"), b"other").unwrap();
+
+        let listed = list_file_backups(&path);
+        let names: Vec<&str> = listed.iter().map(|backup| backup.name.as_str()).collect();
+        assert_eq!(names, [n3.as_str(), n2.as_str(), n1.as_str()], "newest first, malformed/sibling entries ignored");
+        assert_eq!(listed[0].size, 2);
+
+        restore_file_backup(&path, &n2).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"v1");
+        let after_restore = list_file_backups(&path);
+        assert_eq!(after_restore.len(), 4, "the replaced version is saved before restoring");
+        let n4 = after_restore[0].name.clone();
+        assert_eq!(fs::read(&after_restore[0].path).unwrap(), b"v2");
+
+        assert!(restore_file_backup(&path, "../file.txt").is_err());
+        assert!(restore_file_backup(&path, "other.txt.bak_456").is_err());
+        assert!(fs::read(dir.path().join("other.txt.bak_456")).is_ok(), "foreign backup is untouched");
+
+        assert_eq!(prune_file_backups(&path, 2).unwrap(), 2, "keeps the original and the newest");
+        let remaining: Vec<String> = list_file_backups(&path).into_iter().map(|backup| backup.name).collect();
+        assert_eq!(remaining, [n4, n1]);
+        assert_eq!(fs::read(&path).unwrap(), b"v1", "pruning never touches the live file");
+        assert_eq!(prune_file_backups(&path, 2).unwrap(), 0);
+        assert!(prune_file_backups(&path, 0).is_err());
+    }
+
+    #[test]
+    fn flush_refuses_to_overwrite_external_changes() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, b"original").unwrap();
+        let mut vfs = DiskVfs::new(dir.path());
+        assert_eq!(vfs.read(Path::new("a.txt")).unwrap(), b"original");
+        vfs.write(Path::new("a.txt"), b"staged".to_vec()).unwrap();
+        fs::write(&path, b"external").unwrap();
+
+        let error = vfs.flush().unwrap_err().to_string();
+        assert!(error.contains("外部修改") && error.contains("a.txt"), "unexpected error: {error}");
+        assert!(vfs.is_dirty());
+        assert_eq!(fs::read(&path).unwrap(), b"external", "external content must survive");
+        assert_eq!(vfs.read(Path::new("a.txt")).unwrap(), b"staged", "pending edits are kept");
+    }
+
+    #[test]
+    fn flush_refuses_to_create_over_a_new_external_file() {
+        let dir = TempDir::new().unwrap();
+        let mut vfs = DiskVfs::new(dir.path());
+        vfs.write(Path::new("new.txt"), b"staged".to_vec()).unwrap();
+        fs::write(dir.path().join("new.txt"), b"external").unwrap();
+
+        let error = vfs.flush().unwrap_err().to_string();
+        assert!(error.contains("new.txt"), "unexpected error: {error}");
+        assert_eq!(fs::read(dir.path().join("new.txt")).unwrap(), b"external");
+        assert!(vfs.is_dirty());
+    }
+
+    #[test]
+    fn flush_refreshes_baseline_for_successive_applies() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, b"v0").unwrap();
+        let mut vfs = DiskVfs::new(dir.path());
+        assert_eq!(vfs.read(Path::new("a.txt")).unwrap(), b"v0");
+        vfs.write(Path::new("a.txt"), b"v1".to_vec()).unwrap();
+        vfs.flush().unwrap();
+        vfs.write(Path::new("a.txt"), b"v2".to_vec()).unwrap();
+        vfs.flush().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"v2");
+        assert!(!vfs.is_dirty());
+        assert_eq!(vfs.read(Path::new("a.txt")).unwrap(), b"v2");
     }
 }

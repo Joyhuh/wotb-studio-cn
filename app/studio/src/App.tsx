@@ -437,6 +437,42 @@ function App() {
     }
   }, [refreshStaged]);
 
+  const restoreTextBackup = useCallback(async (backupName: string) => {
+    if (applyingRef.current) return false;
+    const tab = workspaceRef.current.tabs.find((item) => item.path === workspaceRef.current.activePath);
+    if (!tab || tab.status !== "clean") {
+      setStatus("该文件有未应用的修改或当前不可编辑，请先应用或放弃修改，再恢复备份。");
+      return false;
+    }
+    applyingRef.current = true;
+    setApplying(true);
+    try {
+      await invoke("vfs_restore_backup", { vpath: tab.path, backupName });
+      try {
+        const bytes = await invoke<ArrayBuffer>("vfs_read", { vpath: tab.path });
+        const content = new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(bytes));
+        const current = workspaceRef.current.tabs.find((item) => item.path === tab.path);
+        if (!current || current.status !== "clean") {
+          setStatus(`${tab.path} 的状态已变化，已恢复磁盘备份但未刷新编辑器，请重新打开该文件。`);
+          return true;
+        }
+        dispatch({ type: "REVERT_TAB", path: tab.path, content });
+      } catch (decodeError) {
+        dispatch({ type: "LOAD_ERROR", path: tab.path, requestId: tab.requestId, error: String(decodeError) });
+        setStatus(`已恢复磁盘备份，但重新读取失败：${decodeError}`);
+        return true;
+      }
+      setStatus(`已从备份恢复 ${tab.path}；恢复前的版本已自动备份。`);
+      return true;
+    } catch (error) {
+      setStatus(`无法恢复备份：${error}`);
+      return false;
+    } finally {
+      applyingRef.current = false;
+      setApplying(false);
+    }
+  }, []);
+
   const discardAll = useCallback(async () => {
     if (applyingRef.current) return;
     if (!confirm("放弃所有草稿和暂存修改？此操作不可撤销。")) return;
@@ -559,7 +595,7 @@ function App() {
         {activeView === "files" ? <ErrorBoundary label="文件树"><FileTree ref={searchRef} entries={entries} selected={workspace.activePath} onSelect={selectFile} expanded={expanded} onExpandedChange={setExpanded} /></ErrorBoundary> : <div className="settings-placeholder"><h2>{activeView === "graphics" ? "运行时" : activeView === "playground" ? "工作流" : activeView === "cache" ? "缓存工具" : activeView === "textures" ? "贴图工坊" : activeView === "voice" ? "语音包" : activeView === "voicecraft" ? "语音包制作" : activeView === "tts" ? "语音生成" : activeView === "unpack" ? "拆解 DVPL" : activeView === "help" ? "帮助" : "设置"}</h2><p className="muted">{gameInstall ? gameInstall.path : "请先打开游戏安装目录。"}</p>{shaderIndex.cycles.length > 0 && <p className="warning-banner">{shaderIndex.cycles.length} 个着色器包含循环。</p>}</div>}
       </section>
       <div className="resize-handle tree-resize" onPointerDown={(event) => startResize("treeWidth", event)} />
-      {activeView === "files" && <ErrorBoundary label="编辑器"><Editor tabs={workspace.tabs} activePath={workspace.activePath} busy={applying} onActivate={(path) => { if (!applyingRef.current) dispatch({ type: "ACTIVATE_TAB", path }); }} onClose={closeTab} onEdit={(path, draft) => dispatch({ type: "EDIT_TAB", path, draft })} onStage={(path) => void stageTab(path)} onApplyAll={() => void applyAll()} onDiscardActive={() => void revertActive()} onDiscardAll={() => void discardAll()} hasUnsavedWork={hasUnsavedWork(workspace)} diagnostics={diagnostics} materialSummary={materialSummary} shaderInfo={activeShader} shaderCompletions={[...new Set([...shaderIndex.macros, "uniform", "property", "fragment_in", "fragment_out", "vertex_in", "vertex_out", "sampler2D", "samplerCUBE", "half", "half2", "half3", "half4", "float", "float2", "float3", "float4"])]} onFormat={() => void formatActive()} onOpenInclude={openInclude} symbolNavigation={workspace.symbolNavigation} onPreviewSymbol={previewSymbol} onPinSymbol={pinSymbol} onTogglePin={() => dispatch({ type: "SET_SYMBOL_PINNED", pinned: !workspace.symbolNavigation.pinned })} onClearSymbol={() => dispatch({ type: "CLEAR_SYMBOL_MAP" })} onPreviousOccurrence={() => navigateByOffset(-1)} onNextOccurrence={() => navigateByOffset(1)} onNavigateOccurrence={(occurrence) => void navigateOccurrence(occurrence)} onGoToDefinition={goToDefinition} onRevealHandled={() => dispatch({ type: "SET_REVEAL_TARGET", target: null })} /></ErrorBoundary>}
+      {activeView === "files" && <ErrorBoundary label="编辑器"><Editor tabs={workspace.tabs} activePath={workspace.activePath} busy={applying} onActivate={(path) => { if (!applyingRef.current) dispatch({ type: "ACTIVATE_TAB", path }); }} onClose={closeTab} onEdit={(path, draft) => dispatch({ type: "EDIT_TAB", path, draft })} onStage={(path) => void stageTab(path)} onApplyAll={() => void applyAll()} onRestoreBackup={restoreTextBackup} onDiscardActive={() => void revertActive()} onDiscardAll={() => void discardAll()} hasUnsavedWork={hasUnsavedWork(workspace)} diagnostics={diagnostics} materialSummary={materialSummary} shaderInfo={activeShader} shaderCompletions={[...new Set([...shaderIndex.macros, "uniform", "property", "fragment_in", "fragment_out", "vertex_in", "vertex_out", "sampler2D", "samplerCUBE", "half", "half2", "half3", "half4", "float", "float2", "float3", "float4"])]} onFormat={() => void formatActive()} onOpenInclude={openInclude} symbolNavigation={workspace.symbolNavigation} onPreviewSymbol={previewSymbol} onPinSymbol={pinSymbol} onTogglePin={() => dispatch({ type: "SET_SYMBOL_PINNED", pinned: !workspace.symbolNavigation.pinned })} onClearSymbol={() => dispatch({ type: "CLEAR_SYMBOL_MAP" })} onPreviousOccurrence={() => navigateByOffset(-1)} onNextOccurrence={() => navigateByOffset(1)} onNavigateOccurrence={(occurrence) => void navigateOccurrence(occurrence)} onGoToDefinition={goToDefinition} onRevealHandled={() => dispatch({ type: "SET_REVEAL_TARGET", target: null })} /></ErrorBoundary>}
       {activeView === "graphics" && <div className="tool-host"><ErrorBoundary label="画质"><GraphicsView running={gameRunning} onStatus={setStatus} /></ErrorBoundary></div>}
       {activeView === "playground" && <div className="tool-host"><ErrorBoundary label="实验场"><PlaygroundView running={gameRunning} hasChanges={hasUnsavedWork(workspace)} onApply={applyAll} onRefreshProcess={refreshProcess} onStatus={setStatus} /></ErrorBoundary></div>}
       {activeView === "cache" && <div className="tool-host"><ErrorBoundary label="着色器缓存"><ShaderCacheView running={gameRunning} onStatus={setStatus} /></ErrorBoundary></div>}
